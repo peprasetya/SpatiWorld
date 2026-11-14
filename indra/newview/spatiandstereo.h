@@ -60,6 +60,16 @@ public:
     // Only side-by-side is drawn so far. Top/bottom is a value the protocol has and this
     // viewer does not yet honour, so it stays one eye rather than drawing the wrong thing.
     static bool isStereo() { return sEyes == EYES_SIDE_BY_SIDE; }
+    // While one of these lives, a frame is drawn as a window's: one view, where the world view
+    // has been put, which is then left alone. For a picture taken between the room's frames;
+    // nothing is resized or told to the host.
+    struct OneView
+    {
+        OneView() : mEyes(sEyes) { sEyes = EYES_MONO; sOneView = true; }
+        ~OneView() { sEyes = mEyes; sOneView = false; }
+        EEyes mEyes;
+    };
+    static bool oneView() { return sOneView; }
 
     // **The canvas: more room than the view.** In stereo the viewer lays itself out on a
     // canvas larger than one eye -- SpatiWorldCanvasWidth by SpatiWorldCanvasHeight views --
@@ -245,6 +255,7 @@ public:
 private:
     static bool  sRemote;
     static EEyes sEyes;
+    static bool  sOneView;
     static S32   sCurrentEye;
     static F32   sEyeSeparation;
 

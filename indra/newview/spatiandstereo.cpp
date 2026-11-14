@@ -64,6 +64,7 @@
 
 bool                  SpatiandStereo::sRemote = false;
 SpatiandStereo::EEyes SpatiandStereo::sEyes = SpatiandStereo::EYES_MONO;
+bool SpatiandStereo::sOneView = false;
 S32                   SpatiandStereo::sCurrentEye = SpatiandStereo::NO_EYE;
 F32                   SpatiandStereo::sEyeSeparation = 0.064f;
 const U8*             SpatiandStereo::sPoses = NULL;

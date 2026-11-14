@@ -53,6 +53,14 @@
 #include "message.h"
 #include "roles_constants.h"
 #include "spatiandstereo.h"
+#include "llbvhloader.h"
+#include "lldatapacker.h"
+#include "llfloatermodelpreview.h"
+#include "llimagepng.h"
+#include "llkeyframemotion.h"
+#include "llmodel.h"
+#include "llbvhconsts.h"
+#include "vjlocalmesh.h"
 
 #include <boost/json.hpp>
 
@@ -1813,6 +1821,366 @@ void doRoom(const Asker& asker, const LLSD& request)
     answer(asker, LLSD::emptyMap());
 }
 
+//-------------------------------------------------------------------------------------------------
+// For making things: a picture of the world, a mesh or an animation tried from a file on this
+// computer (seen by you alone, costing nothing), and the viewer's own upload window.
+
+// A picture of the world as a PNG. "eye" and "look" place the camera for this one picture, in
+// metres from your avatar's middle: forward, left, up; "fov" is how much it takes in from top to
+// bottom, in degrees (60 with "eye": the glasses' own view is narrow). Without them it is your
+// own view.
+void doSnapshot(const Asker& asker, const LLSD& request)
+{
+    const std::string path = request.has("path") ? request["path"].asString() : std::string("/tmp/spatiworld-snapshot.png");
+    const S32 width = llclamp(request.has("width") ? (S32)request["width"].asInteger() : 1024, 64, 4096);
+    const S32 height = llclamp(request.has("height") ? (S32)request["height"].asInteger() : 1024, 64, 4096);
+
+    LLViewerCamera* camera = LLViewerCamera::getInstance();
+    const LLCoordFrame was = *camera;
+    const F32 was_aspect = camera->getAspect();
+    const F32 was_view = camera->getView();
+    if (request.has("fov") || request.has("eye"))
+    {
+        const F32 fov = request.has("fov") ? (F32)request["fov"].asReal() : 60.f;
+        camera->setViewNoBroadcast(llclamp(fov, 5.f, 120.f) * DEG_TO_RAD);
+    }
+    if (request.has("eye"))
+    {
+        LLVector3 forward = gAgent.getAtAxis();
+        forward.mV[VZ] = 0.f;
+        forward.normalize();
+        const LLVector3 left = LLVector3::z_axis % forward;
+        const LLVector3 middle = gAgentAvatarp->getPositionAgent();
+        auto place = [&](const LLSD& v)
+        {
+            return middle + forward * (F32)v[0].asReal() + left * (F32)v[1].asReal()
+                   + LLVector3::z_axis * (F32)v[2].asReal();
+        };
+        const LLVector3 eye = place(request["eye"]);
+        const LLVector3 look = request.has("look") ? place(request["look"]) : middle;
+        camera->setOriginAndLookAt(eye, LLVector3::z_axis, look);
+    }
+
+    LLPointer<LLImageRaw> raw = new LLImageRaw;
+    bool taken = false;
+    const bool ui = request["ui"].asBoolean();
+    const bool hud = !request.has("hud") || request["hud"].asBoolean();
+    if (SpatiandStereo::isStereo())
+    {
+        // The room's two eyes and its canvas are no picture: this one frame is drawn as a
+        // window's, at the origin as the eyes are (see SpatiandStereo::beginFrame), without the
+        // panels, which belong to the canvas.
+        const LLRect box = gViewerWindow->getWorldViewRectRaw();
+        gViewerWindow->setWorldViewRectRawForDrawing(LLRect(0, box.getHeight(), box.getWidth(), 0));
+        {
+            SpatiandStereo::OneView one_view;
+            taken = gViewerWindow->rawSnapshot(raw, width, height, false, false, false, hud, true);
+        }
+        gViewerWindow->setWorldViewRectRawForDrawing(box);
+    }
+    else
+    {
+        taken = gViewerWindow->rawSnapshot(raw, width, height, false, false, ui, hud, true);
+    }
+    camera->setOrigin(was.getOrigin());
+    camera->setAxes(was.getAtAxis(), was.getLeftAxis(), was.getUpAxis());
+    camera->setAspect(was_aspect);
+    camera->setViewNoBroadcast(was_view);
+    if (!taken || raw->isBufferInvalid())
+    {
+        fail(asker, "no picture was taken");
+        return;
+    }
+    if (raw->getWidth() != width || raw->getHeight() != height)
+    {
+        raw->scale(width, height);
+    }
+    LLPointer<LLImagePNG> png = new LLImagePNG;
+    if (!png->encode(raw, 0.f) || !png->save(path))
+    {
+        fail(asker, "could not write " + path);
+        return;
+    }
+    LLSD reply;
+    reply["path"] = path;
+    reply["width"] = raw->getWidth();
+    reply["height"] = raw->getHeight();
+    answer(asker, reply);
+}
+
+bool localMeshFile(const std::string& file, LLLocalMeshFile::LLLocalMeshFileInfo& info)
+{
+    // Local Mesh knows a file by its name without the folder or the ending.
+    const std::string name = gDirUtilp->getBaseFileName(file, true);
+    for (const auto& each : LLLocalMeshSystem::getInstance()->getFileInfoVector())
+    {
+        if (each.mName == name)
+        {
+            info = each;
+            return true;
+        }
+    }
+    return false;
+}
+
+// A mesh file (.dae, .gltf, .glb) shown on one of your prims, as Local Mesh does: only you see
+// it, nothing is uploaded. A prim that is no mesh yet is made one for you alone first. "index"
+// picks among the file's objects; "off" gives the prim back its own shape.
+void doLocalMesh(const Asker& asker, const LLSD& request)
+{
+    LLPointer<LLViewerObject> prim = ownedPrim(asker, request);
+    if (prim.isNull())
+    {
+        return;
+    }
+    if (request["off"].asBoolean())
+    {
+        LLLocalMeshSystem::getInstance()->clearVObject(prim->getID());
+        answer(asker, LLSD::emptyMap());
+        return;
+    }
+    const std::string file = request["file"].asString();
+    if (!LLFile::isfile(file))
+    {
+        fail(asker, "no file " + file);
+        return;
+    }
+    LLLocalMeshFile::LLLocalMeshFileInfo info;
+    if (localMeshFile(file, info))
+    {
+        if (info.mStatus != LLLocalMeshFile::STATUS_LOADING)
+        {
+            LLLocalMeshSystem::getInstance()->reloadFile(info.mLocalID);
+        }
+    }
+    else
+    {
+        LLLocalMeshSystem::getInstance()->addFile(file, true);
+    }
+    const S32 index = (S32)request["index"].asInteger();
+    const bool use_scale = request["scale"].asBoolean();
+    // A prim that is no mesh is made one first, as Local Mesh's own "rez a prim for it" does: a
+    // mesh with no asset to its name, which the region is told of as that button tells it. The
+    // mesh store is asked for that nameless mesh and answers that there is none, which turns the
+    // prim back into a box if the file's shape is already on it -- so the shape goes on a moment
+    // later, once that answer has come and gone.
+    F64 not_before = 0.0;
+    if (!prim->isMesh())
+    {
+        LLVolume* volume = prim->getVolume();
+        prim->setParameterEntryInUse(LLNetworkData::PARAMS_SCULPT, true, true);
+        LLSculptParams* sculpt = prim->getSculptParams();
+        if (!volume || !sculpt)
+        {
+            fail(asker, "this prim cannot carry a mesh");
+            return;
+        }
+        LLVolumeParams params = volume->getParams();
+        sculpt->setSculptTexture(LLUUID::null, LL_SCULPT_TYPE_MESH);
+        params.setSculptID(LLUUID::null, LL_SCULPT_TYPE_MESH);
+        prim->updateVolume(params);
+        not_before = now() + 3.0;
+    }
+    waitFor(120.f,
+            [file, not_before]()
+            {
+                LLLocalMeshFile::LLLocalMeshFileInfo info;
+                return now() >= not_before && localMeshFile(file, info) && info.mStatus != LLLocalMeshFile::STATUS_LOADING;
+            },
+            [asker, prim, file, index, use_scale](bool late) mutable
+            {
+                LLLocalMeshFile::LLLocalMeshFileInfo info;
+                if (late || !localMeshFile(file, info))
+                {
+                    fail(asker, "the file was not read in time");
+                    return;
+                }
+                LLSD reply;
+                reply["objects"] = LLSD::emptyArray();
+                for (const std::string& name : info.mObjectList)
+                {
+                    reply["objects"].append(name);
+                }
+                reply["log"] = LLSD::emptyArray();
+                for (const std::string& line : LLLocalMeshSystem::getInstance()->getFileLog(info.mLocalID))
+                {
+                    reply["log"].append(line);
+                }
+                if (info.mStatus != LLLocalMeshFile::STATUS_ACTIVE)
+                {
+                    reply["error"] = "the file could not be read as a mesh";
+                    answer(asker, reply);
+                    return;
+                }
+                if (prim->isDead() || index < 0 || index >= (S32)info.mObjectList.size())
+                {
+                    reply["error"] = prim->isDead() ? "the prim is gone" : "no object with that index in the file";
+                    answer(asker, reply);
+                    return;
+                }
+                LLLocalMeshSystem::getInstance()->applyVObject(prim->getID(), info.mLocalID, index, use_scale);
+                prim->markForUpdate();
+                reply["rigged"] = prim->isRiggedMesh();
+                reply["size"] = triple(prim->getScale());
+                answer(asker, reply);
+            });
+}
+
+// The animations being tried, by file, and the hold on the avatar while one stands at a moment.
+std::map<std::string, LLUUID> sLocalAnims;
+LLAnimPauseRequest sAnimHold;
+
+void stopLocalAnim(const LLUUID& id)
+{
+    gAgentAvatarp->stopMotion(id, true);
+    gAgentAvatarp->removeMotion(id);
+    LLKeyframeDataCache::removeKeyframeData(id);
+}
+
+// An animation file (.anim, or .bvh as the upload window reads it) played on your own avatar:
+// only you see it, nothing is uploaded. "at" holds it still at that many seconds in, for a
+// picture; "loop" overrides the file's; "stop" ends the one from "file", or all of them.
+void doLocalAnim(const Asker& asker, const LLSD& request)
+{
+    const std::string file = request["file"].asString();
+    sAnimHold = nullptr;
+    if (request["stop"].asBoolean())
+    {
+        for (auto each = sLocalAnims.begin(); each != sLocalAnims.end();)
+        {
+            if (file.empty() || each->first == file)
+            {
+                stopLocalAnim(each->second);
+                each = sLocalAnims.erase(each);
+            }
+            else
+            {
+                ++each;
+            }
+        }
+        answer(asker, LLSD::emptyMap());
+        return;
+    }
+    std::string bytes;
+    {
+        llifstream in(file.c_str(), std::ios::binary);
+        if (!in.is_open())
+        {
+            fail(asker, "no file " + file);
+            return;
+        }
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    std::string lower(file);
+    LLStringUtil::toLower(lower);
+    if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".bvh") == 0)
+    {
+        ELoadStatus status = E_ST_OK;
+        S32 line = 0;
+        auto aliases = gAgentAvatarp->getJointAliases();
+        LLBVHLoader loader(bytes.c_str(), status, line, aliases);
+        if (!loader.isInitialized())
+        {
+            fail(asker, llformat("the BVH file was not understood (status %d, line %d)", (S32)status, line));
+            return;
+        }
+        if (loader.getDuration() > MAX_ANIM_DURATION)
+        {
+            fail(asker, llformat("%.1f s is longer than an animation may be (%.0f s)", loader.getDuration(), MAX_ANIM_DURATION));
+            return;
+        }
+        std::string packed(loader.getOutputSize(), '\0');
+        LLDataPackerBinaryBuffer out((U8*)packed.data(), (S32)packed.size());
+        loader.serialize(out);
+        bytes.swap(packed);
+    }
+    auto old = sLocalAnims.find(file);
+    if (old != sLocalAnims.end())
+    {
+        stopLocalAnim(old->second);
+        sLocalAnims.erase(old);
+    }
+    LLUUID id;
+    id.generate();
+    LLKeyframeMotion* motion = dynamic_cast<LLKeyframeMotion*>(gAgentAvatarp->createMotion(id));
+    LLDataPackerBinaryBuffer in((U8*)bytes.data(), (S32)bytes.size());
+    if (!motion || !motion->deserialize(in, id, false))
+    {
+        gAgentAvatarp->removeMotion(id);
+        LLKeyframeDataCache::removeKeyframeData(id);
+        fail(asker, "the file is not an animation the viewer can play");
+        return;
+    }
+    if (request.has("loop"))
+    {
+        motion->setLoop(request["loop"].asBoolean());
+    }
+    sLocalAnims[file] = id;
+    const F32 at = (F32)request["at"].asReal();
+    gAgentAvatarp->startMotion(id, request.has("at") ? at : 0.f);
+    LLSD reply;
+    reply["duration"] = motion->getDuration();
+    reply["loop"] = (bool)motion->getLoop();
+    reply["priority"] = (S32)motion->getPriority();
+    if (request.has("at"))
+    {
+        // A frame for the motion to take its place, then the avatar is held as it stands.
+        waitFor(0.3f, []() { return false; },
+                [asker, reply](bool)
+                {
+                    sAnimHold = gAgentAvatarp->requestPause();
+                    answer(asker, reply);
+                });
+        return;
+    }
+    answer(asker, reply);
+}
+
+// The viewer's own upload window, opened on a file, for you to look over, see the price and
+// press Upload yourself. Nothing is uploaded and nothing is paid from here.
+void doUpload(const Asker& asker, const LLSD& request)
+{
+    const std::string file = request["file"].asString();
+    if (!LLFile::isfile(file))
+    {
+        fail(asker, "no file " + file);
+        return;
+    }
+    std::string ext = gDirUtilp->getExtension(file);
+    LLStringUtil::toLower(ext);
+    LLSD args;
+    args["filename"] = file;
+    LLSD reply;
+    if (ext == "dae" || ext == "gltf" || ext == "glb")
+    {
+        LLFloaterModelPreview* window = dynamic_cast<LLFloaterModelPreview*>(LLFloaterReg::getInstance("upload_model"));
+        if (!window || window->isModelLoading())
+        {
+            fail(asker, "the model upload window is busy");
+            return;
+        }
+        window->loadModel(LLModel::LOD_HIGH, file);
+        reply["window"] = "upload_model";
+    }
+    else if (ext == "anim" || ext == "bvh")
+    {
+        reply["window"] = ext == "anim" ? "upload_anim_anim" : "upload_anim_bvh";
+        LLFloaterReg::showInstance(reply["window"].asString(), args);
+    }
+    else if (ext == "png" || ext == "tga" || ext == "jpg" || ext == "jpeg" || ext == "bmp")
+    {
+        reply["window"] = "upload_image";
+        LLFloaterReg::showInstance("upload_image", args);
+    }
+    else
+    {
+        fail(asker, "no upload window for ." + ext);
+        return;
+    }
+    reply["waits_for"] = "the owner, who presses Upload in the viewer";
+    answer(asker, reply);
+}
+
 void dispatch(U32 client, const std::string& line)
 {
     Asker asker;
@@ -1857,6 +2225,10 @@ void dispatch(U32 client, const std::string& line)
         { "link", doLink },
         { "name", doName },
         { "dump_ui", doDumpUI },
+        { "snapshot", doSnapshot },
+        { "local_mesh", doLocalMesh },
+        { "local_anim", doLocalAnim },
+        { "upload", doUpload },
     };
     auto found = commands.find(command);
     if (found == commands.end())

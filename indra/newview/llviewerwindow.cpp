@@ -4516,6 +4516,13 @@ void LLViewerWindow::updateWorldViewRect(bool use_full_window)
 {
     LL_RECORD_BLOCK_TIME(FTM_UPDATE_WORLD_VIEW);
 
+    // <SpatiWorld> A picture taken in the room has put the world view where it is drawn.
+    if (SpatiandStereo::oneView())
+    {
+        return;
+    }
+    // </SpatiWorld>
+
     // start off using whole window to render world
     LLRect new_world_rect = mWindowRectRaw;
 
