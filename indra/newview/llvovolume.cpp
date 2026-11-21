@@ -29,6 +29,7 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llvovolume.h"
+#include "spatiandstereo.h" // <SpatiWorld/>
 
 #include <sstream>
 
@@ -887,7 +888,19 @@ void LLVOVolume::updateTextureVirtualSize(bool forced)
 
     if(!forced)
     {
-        if(!isVisible())
+        // <SpatiWorld> In the glasses the HUD is drawn once a frame, on the panel, while the
+        // visibility count moves once per eye; asked afterwards, a HUD prim "was not drawn" and
+        // its textures were let go (a black HUD). A HUD drawn in the HUD's frame keeps them.
+        bool hud_drawn = false;
+        if (SpatiandStereo::isStereo() && isHUDAttachment() && mDrawable.notNull())
+        {
+            const U32 frame = SpatiandStereo::hudVisibleFrame();
+            LLViewerOctreeGroup* group = mDrawable->getGroup();
+            hud_drawn = frame && ((U32)mDrawable->getVisible() == frame
+                                  || (group && (U32)group->getVisible(LLViewerCamera::sCurCameraID) >= frame));
+        }
+        // </SpatiWorld>
+        if(!hud_drawn && !isVisible())
         { //don't load textures for non-visible faces
             const S32 num_faces = mDrawable->getNumFaces();
             for (S32 i = 0; i < num_faces; i++)
