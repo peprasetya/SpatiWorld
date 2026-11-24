@@ -8,6 +8,11 @@
  */
 
 #include "llviewerprecompiledheaders.h"
+#include "lldrawable.h"
+#include "llface.h"
+#include "llvovolume.h"
+#include "llmeshrepository.h"
+#include "llvolume.h"
 
 #include "spatiworldbridge.h"
 
@@ -1931,6 +1936,57 @@ void doLocalMesh(const Asker& asker, const LLSD& request)
     LLPointer<LLViewerObject> prim = ownedPrim(asker, request);
     if (prim.isNull())
     {
+        return;
+    }
+    // "state": what the viewer now takes this prim for -- a way to see, without a picture, whether a
+    // mesh tried on it is still a mesh, still rigged, and at which level of detail.
+    if (request["state"].asBoolean())
+    {
+        LLSD reply;
+        LLVOVolume* vol = dynamic_cast<LLVOVolume*>(prim.get());
+        reply["mesh"] = prim->isMesh();
+        reply["rigged"] = prim->isRiggedMesh();
+        reply["attachment"] = prim->isAttachment();
+        reply["size"] = triple(prim->getScale());
+        if (vol)
+        {
+            reply["local"] = vol->mIsLocalMesh;
+            reply["lod"] = vol->getLOD();
+            if (LLVolume* volume = vol->getVolume())
+            {
+                reply["faces"] = volume->getNumVolumeFaces();
+                reply["loaded"] = volume->isMeshAssetLoaded();
+                reply["unavailable"] = volume->isMeshAssetUnavaliable();
+                reply["sculpt_type"] = (S32)volume->getParams().getSculptType();
+                reply["sculpt_null"] = volume->getParams().getSculptID().isNull();
+                S32 points = 0;
+                for (S32 i = 0; i < volume->getNumVolumeFaces(); ++i)
+                {
+                    points += volume->getVolumeFace(i).mNumVertices;
+                }
+                reply["points"] = points;
+            }
+            if (const LLMeshSkinInfo* skin = vol->getSkinInfo())
+            {
+                reply["joints"] = (S32)skin->mJointNames.size();
+                reply["bind_shape"] = LLSD::emptyArray();
+                const F32* m = skin->mBindShapeMatrix.getF32ptr();
+                for (S32 i = 0; i < 16; ++i)
+                {
+                    reply["bind_shape"].append(m[i]);
+                }
+            }
+        }
+        if (prim->mDrawable.notNull())
+        {
+            reply["drawn_rigged"] = prim->mDrawable->isState(LLDrawable::RIGGED);
+            reply["drawn_faces"] = prim->mDrawable->getNumFaces();
+            if (prim->mDrawable->getNumFaces() > 0 && prim->mDrawable->getFace(0))
+            {
+                reply["face_rigged"] = prim->mDrawable->getFace(0)->isState(LLFace::RIGGED);
+            }
+        }
+        answer(asker, reply);
         return;
     }
     if (request["off"].asBoolean())

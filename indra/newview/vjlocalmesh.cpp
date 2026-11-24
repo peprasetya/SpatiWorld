@@ -346,8 +346,15 @@ void LLLocalMeshObject::normalizeFaceValues(LLLocalMeshFileLOD lod_iter)
 
 void LLLocalMeshObject::fillVolume(LLLocalMeshFileLOD lod)
 {
-    // check if we have data for [lod]
-    if (mFaces[lod].empty())
+    // SpatiWorld: a level the file did not bring takes the next finer one that it did. A level left
+    // empty is one the viewer asks the region for the moment the object is seen at that distance, and
+    // the region knows nothing of a mesh that is only on this machine.
+    S32 from = lod;
+    while (from < LOCAL_LOD_HIGH && mFaces[from].empty())
+    {
+        ++from;
+    }
+    if (mFaces[from].empty())
     {
         return;
     }
@@ -355,7 +362,7 @@ void LLLocalMeshObject::fillVolume(LLLocalMeshFileLOD lod)
     // generate face data
     std::vector<LLVolumeFace> new_faces;
 
-    for (auto& current_submesh : mFaces[lod])
+    for (auto& current_submesh : mFaces[from])
     {
         LLVolumeFace new_face;
         new_face.resizeVertices(static_cast<S32>(current_submesh->getPositions().size()));
@@ -1150,17 +1157,29 @@ void LLLocalMeshFile::applyToVObject(LLUUID viewer_object_id, int object_index, 
     {
         mLoadedObjectList[object_index]->attachSkinInfo();
     }
+    // SpatiWorld: and every level of the shape is filled in before the object takes it, each held
+    // until it has, so that setVolume() finds them loaded and asks the region for nothing. Asked,
+    // the region refuses (403); the store then counts the mesh as not existing, and the object is
+    // turned back from it the next time its level of detail changes.
+    std::vector<LLVolume*> held;
+    for (S32 lod = LOCAL_LOD_LOWEST; lod < LOCAL_NUM_LODS; ++lod)
+    {
+        if (LLVolume* volume = LLPrimitive::getVolumeManager()->refVolume(object_params, lod))
+        {
+            held.push_back(volume);
+        }
+        mLoadedObjectList[object_index]->fillVolume(static_cast<LLLocalMeshFileLOD>(lod));
+    }
     target_object->setVolume(object_params, 3);
+    for (LLVolume* volume : held)
+    {
+        LLPrimitive::getVolumeManager()->unrefVolume(volume);
+    }
     target_object->mIsLocalMesh = true;
     target_object->mIsLocalMeshUsingScale = use_scale;
 
     for (int lod_reverse_iter = 3; lod_reverse_iter >= 0; --lod_reverse_iter)
     {
-        if (!mLoadedSuccessfully[lod_reverse_iter])
-        {
-            continue;
-        }
-
         auto current_lod = static_cast<LLLocalMeshFileLOD>(lod_reverse_iter);
         mLoadedObjectList[object_index]->fillVolume(current_lod);
         LL_INFOS("LocalMesh") << "Loaded LOD " << current_lod << LL_ENDL;
