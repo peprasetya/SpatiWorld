@@ -2147,6 +2147,11 @@ bool fitNearest(const LLVector3& p, const FitGrid& grid, const std::vector<FitTr
 }
 
 // fit prim=ID [clear=0.006] [reach=0.06] [skip=[ids]] [only=[ids]] [rounds=6] [soft=0.012] [dry=true]
+//     [want=FILE]
+// "want": a file holding one number for each of the garment's points, in the order of "at" -- how far
+// off the skin that point is to lie (as it did on the body the garment was made on); below zero, the
+// point is only kept clear. With it cloth standing off this body is drawn in as well as cloth in the
+// skin pushed out, so a garment made on one body lies on another as it was made to.
 void doFit(const Asker& asker, const LLSD& request)
 {
     LLPointer<LLViewerObject> prim = ownedPrim(asker, request);
@@ -2270,6 +2275,18 @@ void doFit(const Asker& asker, const LLSD& request)
         return stats;
     };
 
+    std::vector<F32> want;
+    if (request.has("want"))
+    {
+        llifstream in(request["want"].asString().c_str());
+        F32 v;
+        while (in >> v) want.push_back(v);
+        if (want.size() != cloth.size())
+        {
+            fail(asker, llformat("want holds %d numbers, the garment has %d points", (S32)want.size(), (S32)cloth.size()));
+            return;
+        }
+    }
     std::vector<LLVector3> moved(cloth.size());
     LLSD reply;
     reply["before"] = tally(moved, true);
@@ -2291,9 +2308,11 @@ void doFit(const Asker& asker, const LLSD& request)
             for (size_t i = 0; i < cloth.size(); ++i)
             {
                 F32 d; LLVector3 out; S32 owner;
-                if (fitNearest(cloth[i].posed + moved[i], grid, triangles, reach, d, out, owner) && d < clear)
+                if (!fitNearest(cloth[i].posed + moved[i], grid, triangles, reach, d, out, owner)) continue;
+                const F32 aim = (!want.empty() && want[i] >= 0.f) ? llmax(want[i], clear) : -1.f;
+                if (d < clear || (aim >= 0.f && fabsf(aim - d) > 0.0003f))
                 {
-                    push[i] = out * (clear - d);
+                    push[i] = out * ((aim >= 0.f ? aim : clear) - d);
                     any = true;
                 }
             }
@@ -2320,8 +2339,9 @@ void doFit(const Asker& asker, const LLSD& request)
                             }
                         }
                 LLVector3 spread = weight > 0.f ? sum * (1.f / weight) : LLVector3();
-                // never less than its own need, along its own way out
-                if (push[i].lengthSquared() > spread.lengthSquared()) spread = push[i];
+                // never less than its own need, along its own way out (cloth being drawn in goes the
+                // even way, with its neighbours)
+                if (want.empty() && push[i].lengthSquared() > spread.lengthSquared()) spread = push[i];
                 moved[i] += spread;
             }
         }
