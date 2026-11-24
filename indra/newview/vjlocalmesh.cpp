@@ -1157,6 +1157,18 @@ void LLLocalMeshFile::applyToVObject(LLUUID viewer_object_id, int object_index, 
     {
         mLoadedObjectList[object_index]->attachSkinInfo();
     }
+    // SpatiWorld: and the object is told it is a mesh, of this shape. Local Mesh was written for an
+    // object that already is one; put on a plain prim (the bridge rezzes a box for it), the object's
+    // own sculpt parameters stayed a box's, isMesh() was false, and everything a mesh gets -- its
+    // skin above all -- was passed over: the shape was drawn unrigged, squashed into the prim's box.
+    // Not sent to the region, which has no such mesh; and from here on its word on this object is
+    // not taken (mIsLocalMesh).
+    target_object->setParameterEntryInUse(LLNetworkData::PARAMS_SCULPT, true, false);
+    if (LLSculptParams* sculpt = target_object->getSculptParams())
+    {
+        sculpt->setSculptTexture(object_params.getSculptID(), LL_SCULPT_TYPE_MESH);
+    }
+    target_object->mIsLocalMesh = true;
     // SpatiWorld: and every level of the shape is filled in before the object takes it, each held
     // until it has, so that setVolume() finds them loaded and asks the region for nothing. Asked,
     // the region refuses (403); the store then counts the mesh as not existing, and the object is
