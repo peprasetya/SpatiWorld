@@ -8,9 +8,16 @@
  */
 
 #include "llviewerprecompiledheaders.h"
+#include <unordered_map>
+#include <set>
 #include "lldrawable.h"
 #include "llface.h"
 #include "llvovolume.h"
+#include "llviewerjoint.h"
+#include "llavatarjointmesh.h"
+#include "llpolymesh.h"
+#include "llavatarappearancedefines.h"
+#include "llskinningutil.h"
 #include "llmeshrepository.h"
 #include "llvolume.h"
 
@@ -1931,6 +1938,417 @@ bool localMeshFile(const std::string& file, LLLocalMeshFile::LLLocalMeshFileInfo
 // A mesh file (.dae, .gltf, .glb) shown on one of your prims, as Local Mesh does: only you see
 // it, nothing is uploaded. A prim that is no mesh yet is made one for you alone first. "index"
 // picks among the file's objects; "off" gives the prim back its own shape.
+//-------------------------------------------------------------------------------------------------
+// Fitting: a garment tried as a local mesh, measured against the body it is worn on, here in the
+// viewer, where the body is. What goes out is about the garment alone -- its own points, how far
+// each is from the skin, and how each would have to move to clear it. The body's mesh is used and
+// forgotten: none of its points, faces or normals are ever put in an answer or a file.
+
+struct FitTriangle
+{
+    LLVector3 a, b, c, n;
+    S32 owner;
+};
+
+struct FitPoint
+{
+    LLVector3 posed;        // where it is now, on the posed avatar
+    LLVector3 bind;         // where it is in the file's own space
+    F32 inv[9];             // posed-space step -> file-space step
+};
+
+// The points of a rigged volume as the avatar now holds them, as LLRiggedVolume::update makes them.
+bool fitPosed(LLVOVolume* vol, LLVOAvatar* avatar, std::vector<FitPoint>& points, std::vector<S32>* triangles)
+{
+    const LLMeshSkinInfo* skin = vol ? vol->getSkinInfo() : nullptr;
+    LLVolume* volume = vol ? vol->getVolume() : nullptr;
+    if (!skin || !volume || !avatar)
+    {
+        return false;
+    }
+    LLMatrix4a mat[LL_MAX_JOINTS_PER_MESH_OBJECT];
+    const U32 count = LLSkinningUtil::getMeshJointCount(skin);
+    LLSkinningUtil::initSkinningMatrixPalette(mat, count, skin, avatar);
+    const LLMatrix4a bind_shape = skin->mBindShapeMatrix;
+    const U32 max_joints = LLSkinningUtil::getMaxJointCount();
+    for (S32 i = 0; i < volume->getNumVolumeFaces(); ++i)
+    {
+        const LLVolumeFace& face = volume->getVolumeFace(i);
+        if (!face.mWeights || !face.mPositions)
+        {
+            continue;
+        }
+        const S32 first = (S32)points.size();
+        for (S32 j = 0; j < face.mNumVertices; ++j)
+        {
+            LLMatrix4a final_mat;
+            LLSkinningUtil::getPerVertexSkinMatrix(face.mWeights[j].getF32ptr(), mat, false, final_mat, max_joints);
+            LLVector4a t, dst;
+            bind_shape.affineTransform(face.mPositions[j], t);
+            final_mat.affineTransform(t, dst);
+            FitPoint point;
+            point.posed.set(dst.getF32ptr());
+            point.bind.set(t.getF32ptr());
+            // posed = x*r0 + y*r1 + z*r2 + r3: the three rows are where the file's axes go.
+            const F32* m = final_mat.getF32ptr();
+            const F32 a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], k = m[10];
+            const F32 det = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g);
+            const F32 s = fabsf(det) > 1e-12f ? 1.f / det : 0.f;
+            point.inv[0] = (e * k - f * h) * s; point.inv[1] = (c * h - b * k) * s; point.inv[2] = (b * f - c * e) * s;
+            point.inv[3] = (f * g - d * k) * s; point.inv[4] = (a * k - c * g) * s; point.inv[5] = (c * d - a * f) * s;
+            point.inv[6] = (d * h - e * g) * s; point.inv[7] = (b * g - a * h) * s; point.inv[8] = (a * e - b * d) * s;
+            points.push_back(point);
+        }
+        if (triangles && face.mIndices)
+        {
+            for (S32 j = 0; j + 2 < face.mNumIndices; j += 3)
+            {
+                triangles->push_back(first + face.mIndices[j]);
+                triangles->push_back(first + face.mIndices[j + 1]);
+                triangles->push_back(first + face.mIndices[j + 2]);
+            }
+        }
+    }
+    return !points.empty();
+}
+
+// The classic avatar's own body (head, upper, lower), posed as its shader poses it: each point with
+// one joint and a share of the next, the joint's place in the world with its pivot added
+// (LLViewerJointMesh::uploadJointMatrices, avatarSkinV.glsl).
+S32 fitClassicBody(LLVOAvatar* avatar, std::vector<FitTriangle>& triangles, S32 owner)
+{
+    S32 made = 0;
+    for (S32 id : { (S32)LLAvatarAppearanceDefines::MESH_ID_HEAD, (S32)LLAvatarAppearanceDefines::MESH_ID_UPPER_BODY,
+                    (S32)LLAvatarAppearanceDefines::MESH_ID_LOWER_BODY })
+    {
+        LLViewerJoint* lods = avatar->bodyPart(id);
+        if (!lods || lods->mMeshParts.empty()) continue;
+        LLAvatarJointMesh* part = lods->mMeshParts[0];     // the finest
+        LLPolyMesh* mesh = part ? part->getMesh() : nullptr;
+        LLPolyMesh* reference = mesh ? mesh->getReferenceMesh() : nullptr;
+        if (!reference || !mesh->getCoords() || !mesh->getWeights()) continue;
+        const size_t joints = llmin(reference->mJointRenderData.size(), (size_t)LL_CHARACTER_MAX_JOINTS_PER_MESH);
+        if (!joints) continue;
+        std::vector<LLMatrix4> mat(joints);
+        for (size_t j = 0; j < joints; ++j) mat[j] = *reference->mJointRenderData[j]->mWorldMatrix;
+        std::vector<LLVector3> pivots;
+        bool last = false;
+        for (size_t j = 0; j < reference->mJointRenderData.size() && pivots.size() < joints; ++j)
+        {
+            LLSkinJoint* sj = reference->mJointRenderData[j]->mSkinJoint;
+            if (!sj) { last = false; continue; }
+            if (!last) pivots.push_back(sj->mRootToParentJointSkinOffset);
+            if (pivots.size() < joints) pivots.push_back(sj->mRootToJointSkinOffset);
+            last = true;
+        }
+        for (size_t i = 0; i < pivots.size() && i < joints; ++i)
+        {
+            mat[i].translate(pivots[i] * mat[i].getMat3());
+        }
+        const LLVector4a* coords = mesh->getCoords();
+        const F32* weights = mesh->getWeights();
+        const U32 count = mesh->getNumVertices();
+        std::vector<LLVector3> posed(count);
+        for (U32 k = 0; k < count; ++k)
+        {
+            const S32 i = llclamp((S32)floorf(weights[k]), 0, (S32)joints - 1);
+            const S32 next = llmin(i + 1, (S32)joints - 1);
+            const F32 share = weights[k] - floorf(weights[k]);
+            const LLVector3 v(coords[k].getF32ptr());
+            posed[k] = (v * mat[i]) * (1.f - share) + (v * mat[next]) * share;
+        }
+        LLPolyFace* faces = mesh->getFaces();
+        for (S32 f = 0; f < mesh->getNumFaces(); ++f)
+        {
+            FitTriangle t;
+            t.a = posed[faces[f][0]]; t.b = posed[faces[f][1]]; t.c = posed[faces[f][2]];
+            t.n = (t.b - t.a) % (t.c - t.a);
+            if (t.n.normalize() < 1e-9f) continue;
+            t.owner = owner;
+            triangles.push_back(t);
+            ++made;
+        }
+    }
+    return made;
+}
+
+LLVector3 fitNearestOnTriangle(const LLVector3& p, const FitTriangle& t)
+{
+    const LLVector3 ab = t.b - t.a, ac = t.c - t.a, ap = p - t.a;
+    const F32 d1 = ab * ap, d2 = ac * ap;
+    if (d1 <= 0.f && d2 <= 0.f) return t.a;
+    const LLVector3 bp = p - t.b;
+    const F32 d3 = ab * bp, d4 = ac * bp;
+    if (d3 >= 0.f && d4 <= d3) return t.b;
+    const F32 vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.f && d1 >= 0.f && d3 <= 0.f) return t.a + ab * (d1 / (d1 - d3));
+    const LLVector3 cp = p - t.c;
+    const F32 d5 = ab * cp, d6 = ac * cp;
+    if (d6 >= 0.f && d5 <= d6) return t.c;
+    const F32 vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.f && d2 >= 0.f && d6 <= 0.f) return t.a + ac * (d2 / (d2 - d6));
+    const F32 va = d3 * d6 - d5 * d4;
+    if (va <= 0.f && (d4 - d3) >= 0.f && (d5 - d6) >= 0.f) return t.b + (t.c - t.b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    const F32 denom = 1.f / (va + vb + vc);
+    return t.a + ab * (vb * denom) + ac * (vc * denom);
+}
+
+struct FitGrid
+{
+    F32 cell = 0.03f;
+    std::unordered_map<U64, std::vector<S32>> cells;
+    static U64 key(S32 x, S32 y, S32 z)
+    {
+        return ((U64)(U32)(x + 100000) << 42) ^ ((U64)(U32)(y + 100000) << 21) ^ (U64)(U32)(z + 100000);
+    }
+    S32 at(F32 v) const { return (S32)floorf(v / cell); }
+    void add(S32 index, const LLVector3& lo, const LLVector3& hi)
+    {
+        for (S32 x = at(lo.mV[0]); x <= at(hi.mV[0]); ++x)
+            for (S32 y = at(lo.mV[1]); y <= at(hi.mV[1]); ++y)
+                for (S32 z = at(lo.mV[2]); z <= at(hi.mV[2]); ++z)
+                    cells[key(x, y, z)].push_back(index);
+    }
+};
+
+// The skin nearest a point: how far (below zero inside it), which way is out, and whose it is.
+bool fitNearest(const LLVector3& p, const FitGrid& grid, const std::vector<FitTriangle>& triangles, F32 reach, F32& distance,
+                LLVector3& out, S32& owner)
+{
+    F32 best = reach * reach;
+    bool found = false;
+    const S32 span = (S32)ceilf(reach / grid.cell);
+    const S32 cx = grid.at(p.mV[0]), cy = grid.at(p.mV[1]), cz = grid.at(p.mV[2]);
+    for (S32 x = cx - span; x <= cx + span; ++x)
+        for (S32 y = cy - span; y <= cy + span; ++y)
+            for (S32 z = cz - span; z <= cz + span; ++z)
+            {
+                auto cell = grid.cells.find(FitGrid::key(x, y, z));
+                if (cell == grid.cells.end()) continue;
+                for (S32 index : cell->second)
+                {
+                    const FitTriangle& t = triangles[index];
+                    const LLVector3 q = fitNearestOnTriangle(p, t);
+                    const LLVector3 away = p - q;
+                    const F32 d2 = away.lengthSquared();
+                    if (d2 < best)
+                    {
+                        best = d2;
+                        found = true;
+                        const F32 d = sqrtf(d2);
+                        const bool inside = (away * t.n) < 0.f;
+                        distance = inside ? -d : d;
+                        out = (d > 1e-5f && !inside) ? away * (1.f / d) : t.n;
+                        owner = t.owner;
+                    }
+                }
+            }
+    return found;
+}
+
+// fit prim=ID [clear=0.006] [reach=0.06] [skip=[ids]] [only=[ids]] [rounds=6] [soft=0.012] [dry=true]
+void doFit(const Asker& asker, const LLSD& request)
+{
+    LLPointer<LLViewerObject> prim = ownedPrim(asker, request);
+    if (prim.isNull())
+    {
+        return;
+    }
+    LLVOVolume* garment = dynamic_cast<LLVOVolume*>(prim.get());
+    if (!isAgentAvatarValid() || !garment || !garment->isRiggedMesh() || !garment->isAttachment())
+    {
+        fail(asker, "the garment has to be a rigged mesh, worn");
+        return;
+    }
+    const F32 clear = request.has("clear") ? (F32)request["clear"].asReal() : 0.006f;
+    const F32 reach = request.has("reach") ? (F32)request["reach"].asReal() : 0.06f;
+    const F32 soft = request.has("soft") ? (F32)request["soft"].asReal() : 0.012f;
+    const S32 rounds = request.has("rounds") ? (S32)request["rounds"].asInteger() : 6;
+    std::set<LLUUID> skip, only;
+    for (LLSD::array_const_iterator it = request["skip"].beginArray(); it != request["skip"].endArray(); ++it) skip.insert(it->asUUID());
+    for (LLSD::array_const_iterator it = request["only"].beginArray(); it != request["only"].endArray(); ++it) only.insert(it->asUUID());
+
+    std::vector<FitPoint> cloth;
+    if (!fitPosed(garment, gAgentAvatarp, cloth, nullptr))
+    {
+        fail(asker, "the garment's points could not be read");
+        return;
+    }
+
+    // The body: every rigged mesh worn that is not itself being tried from a file.
+    std::vector<FitTriangle> triangles;
+    LLSD bodies = LLSD::emptyArray();
+    std::vector<S32> nearest_count;
+    for (auto& point : gAgentAvatarp->mAttachmentPoints)
+    {
+        LLViewerJointAttachment* attachment = point.second;
+        if (!attachment || attachment->getIsHUDAttachment())
+        {
+            continue;
+        }
+        for (auto& worn : attachment->mAttachedObjects)
+        {
+            if (worn.isNull()) continue;
+            std::vector<LLViewerObject*> parts{ worn.get() };
+            for (auto& child : worn->getChildren()) parts.push_back(child.get());
+            for (LLViewerObject* part : parts)
+            {
+                LLVOVolume* vol = dynamic_cast<LLVOVolume*>(part);
+                if (!vol || vol == garment || vol->mIsLocalMesh || !vol->isRiggedMesh()) continue;
+                if (skip.count(vol->getID()) || (!only.empty() && !only.count(vol->getID()))) continue;
+                std::vector<FitPoint> points;
+                std::vector<S32> index;
+                if (!fitPosed(vol, gAgentAvatarp, points, &index)) continue;
+                const S32 owner = (S32)bodies.size();
+                for (size_t i = 0; i + 2 < index.size(); i += 3)
+                {
+                    FitTriangle t;
+                    t.a = points[index[i]].posed; t.b = points[index[i + 1]].posed; t.c = points[index[i + 2]].posed;
+                    t.n = (t.b - t.a) % (t.c - t.a);
+                    if (t.n.normalize() < 1e-9f) continue;
+                    t.owner = owner;
+                    triangles.push_back(t);
+                }
+                LLSD body;
+                body["id"] = vol->getID();
+                body["triangles"] = (S32)(index.size() / 3);
+                body["lod"] = vol->getLOD();
+                bodies.append(body);
+                nearest_count.push_back(0);
+            }
+        }
+    }
+    // No mesh body worn (or classic=true): the avatar's own classic body.
+    if (triangles.empty() || request["classic"].asBoolean())
+    {
+        const S32 made = fitClassicBody(gAgentAvatarp, triangles, (S32)bodies.size());
+        if (made)
+        {
+            LLSD body;
+            body["classic"] = true;
+            body["triangles"] = made;
+            body["lod"] = 0;
+            bodies.append(body);
+            nearest_count.push_back(0);
+        }
+    }
+    if (triangles.empty())
+    {
+        fail(asker, "no body to fit to");
+        return;
+    }
+    FitGrid grid;
+    for (S32 i = 0; i < (S32)triangles.size(); ++i)
+    {
+        const FitTriangle& t = triangles[i];
+        LLVector3 lo = t.a, hi = t.a;
+        for (const LLVector3* v : { &t.b, &t.c })
+            for (S32 k = 0; k < 3; ++k) { lo.mV[k] = llmin(lo.mV[k], v->mV[k]); hi.mV[k] = llmax(hi.mV[k], v->mV[k]); }
+        grid.add(i, lo, hi);
+    }
+
+    auto tally = [&](const std::vector<LLVector3>& moved, bool count_owners)
+    {
+        LLSD stats;
+        S32 inside = 0, close = 0, near_body = 0;
+        F32 least = 1.f, sum = 0.f;
+        for (size_t i = 0; i < cloth.size(); ++i)
+        {
+            F32 d; LLVector3 out; S32 owner;
+            if (!fitNearest(cloth[i].posed + moved[i], grid, triangles, reach, d, out, owner)) continue;
+            ++near_body; sum += d; least = llmin(least, d);
+            if (d < 0.f) ++inside;
+            if (d < clear) ++close;
+            if (count_owners) ++nearest_count[owner];
+        }
+        stats["points"] = (S32)cloth.size();
+        stats["near_body"] = near_body;
+        stats["inside"] = inside;
+        stats["closer_than_clear"] = close;
+        stats["least"] = near_body ? least : 0.f;
+        stats["mean"] = near_body ? sum / near_body : 0.f;
+        return stats;
+    };
+
+    std::vector<LLVector3> moved(cloth.size());
+    LLSD reply;
+    reply["before"] = tally(moved, true);
+    for (S32 i = 0; i < (S32)bodies.size(); ++i) bodies[i]["nearest_to"] = nearest_count[i];
+    reply["bodies"] = bodies;
+    reply["clear"] = clear;
+    reply["reach"] = reach;
+    if (!request["dry"].asBoolean())
+    {
+        // The cloth's own points, for spreading a push to the cloth around it (both its sides, and
+        // across its seams, which a walk along its faces would not cross).
+        FitGrid own;
+        own.cell = llmax(soft, 0.004f);
+        for (S32 i = 0; i < (S32)cloth.size(); ++i) own.add(i, cloth[i].posed, cloth[i].posed);
+        for (S32 round = 0; round < rounds; ++round)
+        {
+            std::vector<LLVector3> push(cloth.size());
+            bool any = false;
+            for (size_t i = 0; i < cloth.size(); ++i)
+            {
+                F32 d; LLVector3 out; S32 owner;
+                if (fitNearest(cloth[i].posed + moved[i], grid, triangles, reach, d, out, owner) && d < clear)
+                {
+                    push[i] = out * (clear - d);
+                    any = true;
+                }
+            }
+            if (!any) break;
+            const bool last = round >= rounds - 2;     // the last rounds push only what still needs it
+            for (size_t i = 0; i < cloth.size(); ++i)
+            {
+                if (last || soft <= 0.f) { moved[i] += push[i]; continue; }
+                LLVector3 sum; F32 weight = 0.f;
+                const LLVector3& p = cloth[i].posed;
+                const S32 cx = own.at(p.mV[0]), cy = own.at(p.mV[1]), cz = own.at(p.mV[2]);
+                for (S32 x = cx - 1; x <= cx + 1; ++x)
+                    for (S32 y = cy - 1; y <= cy + 1; ++y)
+                        for (S32 z = cz - 1; z <= cz + 1; ++z)
+                        {
+                            auto cell = own.cells.find(FitGrid::key(x, y, z));
+                            if (cell == own.cells.end()) continue;
+                            for (S32 other : cell->second)
+                            {
+                                const F32 r2 = (cloth[other].posed - p).lengthSquared();
+                                if (r2 > soft * soft) continue;
+                                const F32 w = 1.f - r2 / (soft * soft);
+                                sum += push[other] * w; weight += w;
+                            }
+                        }
+                LLVector3 spread = weight > 0.f ? sum * (1.f / weight) : LLVector3();
+                // never less than its own need, along its own way out
+                if (push[i].lengthSquared() > spread.lengthSquared()) spread = push[i];
+                moved[i] += spread;
+            }
+        }
+        reply["after"] = tally(moved, false);
+        // The garment's points in its file's space, and each one's step there.
+        LLSD at = LLSD::emptyArray(), step = LLSD::emptyArray();
+        F32 longest = 0.f;
+        S32 changed = 0;
+        for (size_t i = 0; i < cloth.size(); ++i)
+        {
+            const F32* m = cloth[i].inv;
+            const LLVector3& v = moved[i];
+            const LLVector3 s(m[0] * v.mV[0] + m[1] * v.mV[1] + m[2] * v.mV[2], m[3] * v.mV[0] + m[4] * v.mV[1] + m[5] * v.mV[2],
+                              m[6] * v.mV[0] + m[7] * v.mV[1] + m[8] * v.mV[2]);
+            for (S32 k = 0; k < 3; ++k) { at.append(cloth[i].bind.mV[k]); step.append(s.mV[k]); }
+            longest = llmax(longest, s.length());
+            if (s.lengthSquared() > 1e-10f) ++changed;
+        }
+        reply["at"] = at;
+        reply["step"] = step;
+        reply["moved_points"] = changed;
+        reply["longest_step"] = longest;
+    }
+    answer(asker, reply);
+}
+
+
 void doLocalMesh(const Asker& asker, const LLSD& request)
 {
     LLPointer<LLViewerObject> prim = ownedPrim(asker, request);
@@ -2283,6 +2701,7 @@ void dispatch(U32 client, const std::string& line)
         { "dump_ui", doDumpUI },
         { "snapshot", doSnapshot },
         { "local_mesh", doLocalMesh },
+        { "fit", doFit },
         { "local_anim", doLocalAnim },
         { "upload", doUpload },
     };

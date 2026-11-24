@@ -975,6 +975,9 @@ public:
 protected:
     void            releaseMeshData();
     virtual void restoreMeshData();
+public:
+    // SpatiWorld: a part of the classic body (LLAvatarAppearanceDefines::EMeshIndex), for the bridge's fitting.
+    LLViewerJoint*  bodyPart(S32 idx) { return getViewerJoint(idx); }
 private:
     virtual void    dirtyMesh(S32 priority); // Dirty the avatar mesh, with priority
     LLViewerJoint*  getViewerJoint(S32 idx);
