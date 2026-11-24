@@ -1139,6 +1139,17 @@ void LLLocalMeshFile::applyToVObject(LLUUID viewer_object_id, int object_index, 
     }
 
     auto object_params = mLoadedObjectList[object_index]->getVolumeParams();
+    // SpatiWorld: a rigged object's skin is put where the viewer looks for it BEFORE the object takes
+    // the file's shape. setVolume() asks the mesh store for the skin of the new shape; not finding it,
+    // the store asks the region, which knows nothing of a mesh that is only on this machine, and when
+    // that refusal comes back (a second later) the object's skin is taken away again -- after
+    // notifySkinInfoLoaded() below had given it. The mesh was then drawn unrigged, squashed into the
+    // prim's box at the attachment point (seen 2026-11-24 with a worn garment).
+    const bool rigged_object = mLoadedObjectList[object_index]->getIsRiggedObject();
+    if (rigged_object)
+    {
+        mLoadedObjectList[object_index]->attachSkinInfo();
+    }
     target_object->setVolume(object_params, 3);
     target_object->mIsLocalMesh = true;
     target_object->mIsLocalMeshUsingScale = use_scale;
