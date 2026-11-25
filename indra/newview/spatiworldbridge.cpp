@@ -2163,11 +2163,43 @@ bool fitNearest(const LLVector3& p, const FitGrid& grid, const std::vector<FitTr
 }
 
 // fit prim=ID [clear=0.006] [reach=0.06] [skip=[ids]] [only=[ids]] [rounds=6] [soft=0.012] [dry=true]
-//     [want=FILE]
+//     [want=FILE] [joints=[names]]   (joints: also "posed_on", each point posed as if wholly on that joint)
 // "want": a file holding one number for each of the garment's points, in the order of "at" -- how far
 // off the skin that point is to lie (as it did on the body the garment was made on); below zero, the
 // point is only kept clear. With it cloth standing off this body is drawn in as well as cloth in the
 // skin pushed out, so a garment made on one body lies on another as it was made to.
+// Where each of a garment's points would be, posed now, if it went wholly with one of the garment's joints: for
+// measuring how a body's physics moves (a breast's bones) against how the garment's weights follow it. Bone
+// motion only; nothing of the body. Empty if the garment has no such joint.
+std::vector<F32> fitPosedOnJoint(LLVOVolume* vol, LLVOAvatar* avatar, const std::string& joint)
+{
+    std::vector<F32> out;
+    const LLMeshSkinInfo* skin = vol ? vol->getSkinInfo() : nullptr;
+    LLVolume* volume = vol ? vol->getVolume() : nullptr;
+    if (!skin || !volume || !avatar) return out;
+    S32 j = -1;
+    for (size_t k = 0; k < skin->mJointNames.size(); ++k)
+        if (skin->mJointNames[k] == joint) j = (S32)k;
+    const U32 count = LLSkinningUtil::getMeshJointCount(skin);
+    if (j < 0 || j >= (S32)count) return out;
+    LLMatrix4a mat[LL_MAX_JOINTS_PER_MESH_OBJECT];
+    LLSkinningUtil::initSkinningMatrixPalette(mat, count, skin, avatar);
+    const LLMatrix4a bind_shape = skin->mBindShapeMatrix;
+    for (S32 i = 0; i < volume->getNumVolumeFaces(); ++i)
+    {
+        const LLVolumeFace& face = volume->getVolumeFace(i);
+        if (!face.mWeights || !face.mPositions) continue;
+        for (S32 v = 0; v < face.mNumVertices; ++v)
+        {
+            LLVector4a t, dst;
+            bind_shape.affineTransform(face.mPositions[v], t);
+            mat[j].affineTransform(t, dst);
+            out.push_back(dst[0]); out.push_back(dst[1]); out.push_back(dst[2]);
+        }
+    }
+    return out;
+}
+
 void doFit(const Asker& asker, const LLSD& request)
 {
     LLPointer<LLViewerObject> prim = ownedPrim(asker, request);
@@ -2286,12 +2318,15 @@ void doFit(const Asker& asker, const LLSD& request)
         S32 rounds;
         bool dry;
         LLSD reply;
+        std::vector<std::pair<std::string, std::vector<F32>>> on_joint;   // joints=[...]: posed as if wholly on each
         std::atomic<bool> done{ false };
     };
     auto job = std::make_shared<FitJob>();
     job->cloth = std::move(cloth); job->triangles = std::move(triangles); job->want = std::move(want);
     job->nearest_count = std::move(nearest_count); job->bodies = llsd_clone(bodies);   // its own: LLSD counts its sharers without locks
     job->clear = clear; job->reach = reach; job->soft = soft; job->rounds = rounds; job->dry = request["dry"].asBoolean();
+    for (LLSD::array_const_iterator it = request["joints"].beginArray(); it != request["joints"].endArray(); ++it)
+        job->on_joint.emplace_back(it->asString(), fitPosedOnJoint(garment, gAgentAvatarp, it->asString()));
     std::thread([job]()
     {
     const std::vector<FitPoint>& cloth = job->cloth;
@@ -2411,6 +2446,17 @@ void doFit(const Asker& asker, const LLSD& request)
         reply["step"] = step;
         reply["moved_points"] = changed;
         reply["longest_step"] = longest;
+    }
+    if (!job->on_joint.empty())
+    {
+        LLSD posed_on = LLSD::emptyMap();
+        for (const auto& pj : job->on_joint)
+        {
+            LLSD arr = LLSD::emptyArray();
+            for (F32 f : pj.second) arr.append(f);
+            posed_on[pj.first] = arr;
+        }
+        reply["posed_on"] = posed_on;
     }
     job->reply = reply;
     job->done = true;
