@@ -1725,6 +1725,12 @@ void render_ui(F32 zoom_factor, int subfield)
                     // UI's state here has depth off, and without it the HUD's solid prims
                     // neither sorted nor covered the layer, and were never seen.
                     LLGLDepthTest hud_depth(GL_TRUE, GL_TRUE, GL_LEQUAL);
+                    // And blending off, as the HUD has it when it is
+                    // drawn before the UI's state is set (above, out of the glasses). A solid
+                    // face keeps its shininess where a colour's alpha would be -- nothing, for
+                    // a plain one -- so blended it wrote its depth and no colour: black, once
+                    // covered. The alpha faces switch blending on for themselves.
+                    LLGLDisable hud_no_blend(GL_BLEND);
                     render_hud_attachments();
                     // Its solid faces cover the layer, if no alpha pass has already seen to it.
                     SpatiandStereo::coverHud();

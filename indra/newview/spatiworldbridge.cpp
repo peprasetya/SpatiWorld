@@ -2672,6 +2672,92 @@ void doLocalAnim(const Asker& asker, const LLSD& request)
     answer(asker, reply);
 }
 
+// How each face of the worn HUDs stands with the renderer: its pool, its light, its alpha, and
+// what its texture has loaded. Numbers only -- no names, no keys -- for finding why a HUD face
+// draws wrong in the glasses.
+void doHudFaces(const Asker& asker, const LLSD&)
+{
+    LLSD reply;
+    LLSD faces = LLSD::emptyArray();
+    if (!isAgentAvatarValid())
+    {
+        fail(asker, "no avatar yet");
+        return;
+    }
+    S32 hud_no = 0;
+    for (auto& point : gAgentAvatarp->mAttachmentPoints)
+    {
+        LLViewerJointAttachment* attachment = point.second;
+        if (!attachment || !attachment->getIsHUDAttachment()) continue;
+        for (auto& worn : attachment->mAttachedObjects)
+        {
+            if (worn.isNull()) continue;
+            ++hud_no;
+            std::vector<LLViewerObject*> parts{ worn.get() };
+            for (auto& child : worn->getChildren()) parts.push_back(child.get());
+            S32 prim_no = 0;
+            for (LLViewerObject* part : parts)
+            {
+                ++prim_no;
+                LLVOVolume* vol = dynamic_cast<LLVOVolume*>(part);
+                if (!vol || vol->mDrawable.isNull()) continue;
+                LLDrawable* drawable = vol->mDrawable;
+                LLViewerOctreeGroup* group = drawable->getGroup();
+                const LLVector3 scale = vol->getScale();
+                for (S32 f = 0; f < drawable->getNumFaces(); ++f)
+                {
+                    LLFace* face = drawable->getFace(f);
+                    const LLTextureEntry* te = face ? face->getTextureEntry() : nullptr;
+                    if (!face || !te) continue;
+                    LLSD row;
+                    row["hud"] = hud_no;
+                    row["prim"] = prim_no;
+                    row["face"] = f;
+                    row["size"] = llsd::array(scale.mV[0], scale.mV[1], scale.mV[2]);
+                    row["pool"] = (S32)face->getPoolType();
+                    row["fullbright"] = (S32)te->getFullbright();
+                    row["glow"] = te->getGlow();
+                    const LLColor4& c = te->getColor();
+                    row["color"] = llsd::array(c.mV[0], c.mV[1], c.mV[2], c.mV[3]);
+                    row["material"] = te->getMaterialParams().notNull();
+                    row["alpha_mode"] = te->getMaterialParams().notNull() ? (S32)te->getMaterialParams()->getDiffuseAlphaMode() : -1;
+                    row["gltf"] = te->getGLTFRenderMaterial() != nullptr;
+                    row["vsize"] = face->getVirtualSize();
+                    row["pixel_area"] = face->getPixelArea();
+                    row["verts"] = (S32)face->getGeomCount();
+                    row["has_vb"] = face->getVertexBuffer() != nullptr;
+                    row["drawable_visible"] = (S32)drawable->getVisible();
+                    row["group_visible"] = group ? (S32)group->getVisible(LLViewerCamera::sCurCameraID) : -1;
+                    row["vol_visible"] = vol->isVisible();
+                    if (LLViewerTexture* tex = face->getTexture())
+                    {
+                        row["tex_gl"] = tex->hasGLTexture();
+                        row["tex_discard"] = tex->getDiscardLevel();
+                        row["tex_components"] = (S32)tex->getComponents();
+                        row["tex_full"] = llsd::array(tex->getFullWidth(), tex->getFullHeight());
+                        row["tex_size"] = llsd::array(tex->getWidth(), tex->getHeight());
+                        row["tex_boost"] = tex->getBoostLevel();
+                        row["tex_missing"] = tex->isMissingAsset();
+                        row["tex_max_vsize"] = tex->getMaxVirtualSize();
+                        if (LLViewerFetchedTexture* fetched = dynamic_cast<LLViewerFetchedTexture*>(tex))
+                        {
+                            row["tex_desired"] = fetched->getDesiredDiscardLevel();
+                            row["tex_fetching"] = fetched->isFetching();
+                            row["tex_default"] = fetched == LLViewerFetchedTexture::sDefaultImagep.get();
+                        }
+                    }
+                    faces.append(row);
+                }
+            }
+        }
+    }
+    reply["faces"] = faces;
+    reply["frame"] = (S32)LLDrawable::getCurrentFrame();
+    reply["hud_frame"] = (S32)SpatiandStereo::hudVisibleFrame();
+    reply["stereo"] = SpatiandStereo::isStereo();
+    answer(asker, reply);
+}
+
 // The viewer's own upload window, opened on a file, for you to look over, see the price and
 // press Upload yourself. Nothing is uploaded and nothing is paid from here.
 void doUpload(const Asker& asker, const LLSD& request)
@@ -2766,6 +2852,7 @@ void dispatch(U32 client, const std::string& line)
         { "fit", doFit },
         { "local_anim", doLocalAnim },
         { "upload", doUpload },
+        { "hud_faces", doHudFaces },
     };
     auto found = commands.find(command);
     if (found == commands.end())
