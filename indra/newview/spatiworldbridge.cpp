@@ -13,6 +13,9 @@
 #include "lldrawable.h"
 #include "llface.h"
 #include "llvovolume.h"
+#include <atomic>
+#include <thread>
+#include "llsdutil.h"
 #include "llviewerjoint.h"
 #include "llavatarjointmesh.h"
 #include "llpolymesh.h"
@@ -2242,6 +2245,49 @@ void doFit(const Asker& asker, const LLSD& request)
         fail(asker, "no body to fit to");
         return;
     }
+    std::vector<F32> want;
+    if (request.has("want"))
+    {
+        llifstream in(request["want"].asString().c_str());
+        F32 v;
+        while (in >> v) want.push_back(v);
+        if (want.size() != cloth.size())
+        {
+            fail(asker, llformat("want holds %d numbers, the garment has %d points", (S32)want.size(), (S32)cloth.size()));
+            return;
+        }
+    }
+
+    // What follows is only arithmetic on what was read above, and it can take long: a body of some
+    // two hundred pieces and a dense head, looked at 10 cm round each point, held the viewer's main
+    // thread for 101 s and the region dropped the avatar (2026-11-25). So it goes on a thread of its
+    // own, with its own copies; the answer is sent from the main thread when it is done.
+    struct FitJob
+    {
+        std::vector<FitPoint> cloth;
+        std::vector<FitTriangle> triangles;
+        std::vector<F32> want;
+        std::vector<S32> nearest_count;
+        LLSD bodies;
+        F32 clear, reach, soft;
+        S32 rounds;
+        bool dry;
+        LLSD reply;
+        std::atomic<bool> done{ false };
+    };
+    auto job = std::make_shared<FitJob>();
+    job->cloth = std::move(cloth); job->triangles = std::move(triangles); job->want = std::move(want);
+    job->nearest_count = std::move(nearest_count); job->bodies = llsd_clone(bodies);   // its own: LLSD counts its sharers without locks
+    job->clear = clear; job->reach = reach; job->soft = soft; job->rounds = rounds; job->dry = request["dry"].asBoolean();
+    std::thread([job]()
+    {
+    const std::vector<FitPoint>& cloth = job->cloth;
+    const std::vector<FitTriangle>& triangles = job->triangles;
+    const std::vector<F32>& want = job->want;
+    std::vector<S32>& nearest_count = job->nearest_count;
+    LLSD& bodies = job->bodies;
+    const F32 clear = job->clear, reach = job->reach, soft = job->soft;
+    const S32 rounds = job->rounds;
     FitGrid grid;
     for (S32 i = 0; i < (S32)triangles.size(); ++i)
     {
@@ -2275,18 +2321,6 @@ void doFit(const Asker& asker, const LLSD& request)
         return stats;
     };
 
-    std::vector<F32> want;
-    if (request.has("want"))
-    {
-        llifstream in(request["want"].asString().c_str());
-        F32 v;
-        while (in >> v) want.push_back(v);
-        if (want.size() != cloth.size())
-        {
-            fail(asker, llformat("want holds %d numbers, the garment has %d points", (S32)want.size(), (S32)cloth.size()));
-            return;
-        }
-    }
     std::vector<LLVector3> moved(cloth.size());
     LLSD reply;
     reply["before"] = tally(moved, true);
@@ -2294,7 +2328,7 @@ void doFit(const Asker& asker, const LLSD& request)
     reply["bodies"] = bodies;
     reply["clear"] = clear;
     reply["reach"] = reach;
-    if (!request["dry"].asBoolean())
+    if (!job->dry)
     {
         // The cloth's own points, for spreading a push to the cloth around it (both its sides, and
         // across its seams, which a walk along its faces would not cross).
@@ -2365,7 +2399,15 @@ void doFit(const Asker& asker, const LLSD& request)
         reply["moved_points"] = changed;
         reply["longest_step"] = longest;
     }
-    answer(asker, reply);
+    job->reply = reply;
+    job->done = true;
+    }).detach();
+    waitFor(900.f, [job]() { return job->done.load(); },
+            [asker, job](bool late)
+            {
+                if (late) fail(asker, "the fit took more than 15 minutes");
+                else answer(asker, job->reply);
+            });
 }
 
 
