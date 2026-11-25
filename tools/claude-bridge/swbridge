@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""br.py CMD key=json ... : one request to SpatiWorld's bridge, the reply printed."""
+import json, os, socket, sys
+req = {"id": 1, "cmd": sys.argv[1]}
+for a in sys.argv[2:]:
+    k, v = a.split("=", 1)
+    try: req[k] = json.loads(v)
+    except ValueError: req[k] = v
+s = socket.socket(socket.AF_UNIX)
+s.connect("/run/user/%d/spatiworld/bridge.sock" % os.getuid())
+s.sendall((json.dumps(req) + "\n").encode())
+s.settimeout(180)
+buf = b""
+while b"\n" not in buf:
+    d = s.recv(65536)
+    if not d: break
+    buf += d
+print(buf.decode().strip())
