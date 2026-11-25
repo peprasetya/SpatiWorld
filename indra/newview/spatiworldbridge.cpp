@@ -16,6 +16,8 @@
 #include <atomic>
 #include <thread>
 #include "llsdutil.h"
+#include "lllocalbitmaps.h"
+#include "llmaterial.h"
 #include "llviewerjoint.h"
 #include "llavatarjointmesh.h"
 #include "llpolymesh.h"
@@ -2422,6 +2424,135 @@ void doFit(const Asker& asker, const LLSD& request)
 }
 
 
+// probe prim=GARMENT object=OBJECT: where something else worn hangs to, in the garment's own file space
+// -- the lowest point of OBJECT's shown faces (a chain's end), carried into the file by the garment
+// point nearest it. Only that one point comes out, never the object's shape.
+void doProbe(const Asker& asker, const LLSD& request)
+{
+    LLPointer<LLViewerObject> prim = ownedPrim(asker, request);
+    if (prim.isNull()) return;
+    LLVOVolume* garment = dynamic_cast<LLVOVolume*>(prim.get());
+    if (!isAgentAvatarValid() || !garment || !garment->isRiggedMesh())
+    {
+        fail(asker, "the garment has to be a rigged mesh, worn");
+        return;
+    }
+    const LLUUID target = request["object"].asUUID();
+    LLViewerObject* root = nullptr;
+    for (auto& point : gAgentAvatarp->mAttachmentPoints)
+        for (auto& worn : point.second->mAttachedObjects)
+            if (worn.notNull() && worn->getID() == target) root = worn.get();
+    if (!root)
+    {
+        fail(asker, "that object is not worn");
+        return;
+    }
+    std::vector<LLViewerObject*> parts{ root };
+    for (auto& child : root->getChildren()) parts.push_back(child.get());
+    bool found = false;
+    LLVector3 low;
+    S32 seen = 0, hidden = 0;
+    for (LLViewerObject* part : parts)
+    {
+        LLVOVolume* vol = dynamic_cast<LLVOVolume*>(part);
+        if (!vol || !vol->getVolume()) continue;
+        ++seen;
+        std::vector<FitPoint> rigged;
+        const bool is_rigged = vol->isRiggedMesh() && fitPosed(vol, gAgentAvatarp, rigged, nullptr);
+        LLVolume* volume = vol->getVolume();
+        S32 base = 0;
+        for (S32 i = 0; i < volume->getNumVolumeFaces(); ++i)
+        {
+            const LLVolumeFace& face = volume->getVolumeFace(i);
+            const LLTextureEntry* te = vol->getTE((U8)i);
+            const bool shown = !(te && te->getColor().mV[VALPHA] < 0.01f);
+            if (!shown) ++hidden;
+            for (S32 j = 0; j < face.mNumVertices; ++j)
+            {
+                LLVector3 p;
+                if (is_rigged)
+                {
+                    if (base + j >= (S32)rigged.size()) break;
+                    p = rigged[base + j].posed;
+                }
+                else
+                {
+                    p = vol->volumePositionToAgent(LLVector3(face.mPositions[j].getF32ptr()));
+                }
+                if (shown && (!found || p.mV[VZ] < low.mV[VZ])) { low = p; found = true; }
+            }
+            if (is_rigged && face.mWeights && face.mPositions) base += face.mNumVertices;
+        }
+    }
+    if (!found)
+    {
+        fail(asker, "nothing of that object is shown");
+        return;
+    }
+    std::vector<FitPoint> cloth;
+    if (!fitPosed(garment, gAgentAvatarp, cloth, nullptr))
+    {
+        fail(asker, "the garment's points could not be read");
+        return;
+    }
+    size_t best = 0;
+    for (size_t i = 1; i < cloth.size(); ++i)
+        if ((cloth[i].posed - low).lengthSquared() < (cloth[best].posed - low).lengthSquared()) best = i;
+    const F32* m = cloth[best].inv;
+    const LLVector3 v = low - cloth[best].posed;
+    const LLVector3 s(m[0] * v.mV[0] + m[1] * v.mV[1] + m[2] * v.mV[2], m[3] * v.mV[0] + m[4] * v.mV[1] + m[5] * v.mV[2],
+                      m[6] * v.mV[0] + m[7] * v.mV[1] + m[8] * v.mV[2]);
+    const LLVector3 at = cloth[best].bind + s;
+    LLSD reply;
+    reply["lowest"] = llsd::array(at.mV[0], at.mV[1], at.mV[2]);
+    reply["from_nearest_point"] = v.length();
+    reply["prims"] = seen;
+    reply["hidden_faces"] = hidden;
+    answer(asker, reply);
+}
+
+// local_texture prim=ID file=PNG [normal=PNG] [specular=PNG] [face=N]: a picture from a file on a worn prim's
+// face (every face without face=), as the viewer's Local Textures do: seen in this viewer only, nothing
+// uploaded, nothing paid, nothing told to the region. For trying a garment's textures before upload.
+void doLocalTexture(const Asker& asker, const LLSD& request)
+{
+    LLViewerObject* prim = ownedPrim(asker, request);
+    if (!prim) return;
+    auto local = [](const std::string& file) -> LLUUID
+    {
+        if (file.empty()) return LLUUID::null;
+        const LLUUID tracking = LLLocalBitmapMgr::getInstance()->addUnit(file);
+        return tracking.isNull() ? LLUUID::null : LLLocalBitmapMgr::getInstance()->getWorldID(tracking);
+    };
+    const LLUUID diffuse = local(request["file"].asString());
+    if (diffuse.isNull())
+    {
+        fail(asker, "the picture could not be read: " + request["file"].asString());
+        return;
+    }
+    const LLUUID normal = local(request["normal"].asString()), specular = local(request["specular"].asString());
+    const S32 faces = prim->getNumTEs();
+    const S32 only = request.has("face") ? (S32)request["face"].asInteger() : -1;
+    S32 set = 0;
+    for (S32 f = 0; f < faces; ++f)
+    {
+        if (only >= 0 && f != only) continue;
+        prim->setTETexture((U8)f, diffuse);
+        if (normal.notNull() || specular.notNull())
+        {
+            LLMaterialPtr mat = new LLMaterial();
+            if (normal.notNull()) mat->setNormalID(normal);
+            if (specular.notNull()) mat->setSpecularID(specular);
+            prim->setTEMaterialParams((U8)f, mat);
+        }
+        ++set;
+    }
+    LLSD reply;
+    reply["faces"] = set;
+    reply["of"] = faces;
+    answer(asker, reply);
+}
+
 void doLocalMesh(const Asker& asker, const LLSD& request)
 {
     LLPointer<LLViewerObject> prim = ownedPrim(asker, request);
@@ -2861,6 +2992,8 @@ void dispatch(U32 client, const std::string& line)
         { "snapshot", doSnapshot },
         { "local_mesh", doLocalMesh },
         { "fit", doFit },
+        { "probe", doProbe },
+        { "local_texture", doLocalTexture },
         { "local_anim", doLocalAnim },
         { "upload", doUpload },
         { "hud_faces", doHudFaces },
