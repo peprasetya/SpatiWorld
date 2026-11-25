@@ -1981,6 +1981,17 @@ bool fitPosed(LLVOVolume* vol, LLVOAvatar* avatar, std::vector<FitPoint>& points
         {
             continue;
         }
+        // A body's face set to nothing is not skin: a mesh body keeps its alternatives (other feet,
+        // hands, shapes) and the parts its wearer hides as faces of alpha 0. Counted as skin, they
+        // held cloth 3 to 5 cm out from the skin that shows (2026-11-25).
+        if (triangles)
+        {
+            const LLTextureEntry* te = vol->getTE((U8)i);
+            if (te && te->getColor().mV[VALPHA] < 0.01f)
+            {
+                continue;
+            }
+        }
         const S32 first = (S32)points.size();
         for (S32 j = 0; j < face.mNumVertices; ++j)
         {
