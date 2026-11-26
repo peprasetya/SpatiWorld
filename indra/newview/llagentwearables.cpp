@@ -308,6 +308,12 @@ void LLAgentWearables::AddWearableToAgentInventoryCallback::fire(const LLUUID& i
             new LLUpdateAppearanceAndEditWearableOnDestroy(inv_item), mDescription);
         editWearable(inv_item);
     }
+    // <SpatiWorld>
+    if (mTodo & CALL_WEARITEM_QUIETLY)
+    {
+        LLAppearanceMgr::instance().addCOFItemLink(inv_item, new LLUpdateAppearanceOnDestroy(), mDescription);
+    }
+    // </SpatiWorld>
 }
 
 void LLAgentWearables::addWearabletoAgentInventoryDone(const LLWearableType::EType type,
@@ -436,7 +442,8 @@ void LLAgentWearables::saveWearableAs(const LLWearableType::EType type,
                                       const U32 index,
                                       const std::string& new_name,
                                       const std::string& description,
-                                      bool save_in_lost_and_found)
+                                      bool save_in_lost_and_found,
+                                      bool edit_after) // <SpatiWorld/>
 {
     if (!isWearableCopyable(type, index))
     {
@@ -468,7 +475,10 @@ void LLAgentWearables::saveWearableAs(const LLWearableType::EType type,
             type,
             index,
             new_wearable,
-            AddWearableToAgentInventoryCallback::CALL_WEARITEM,
+            // <SpatiWorld>
+            edit_after ? AddWearableToAgentInventoryCallback::CALL_WEARITEM
+                       : AddWearableToAgentInventoryCallback::CALL_WEARITEM_QUIETLY,
+            // </SpatiWorld>
             description
             );
     LLUUID category_id;

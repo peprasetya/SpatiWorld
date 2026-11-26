@@ -17,3 +17,57 @@ is anyone's creation: creations are kept outside this project.
 What the garment tools use most: `fit` (a worn rigged mesh measured against the body; `joints=[...]`: also
 posed as if wholly on each joint), `probe` (where something worn hangs to, in a garment's file space),
 `local_mesh`, `local_texture`, `local_anim`, `snapshot`, `upload` (opens the window; the owner presses Upload).
+
+## The shape you wear
+
+For measuring a garment on several bodies. Everything goes the way the appearance editor does it (its sliders,
+its Save, Save As and Undo Changes), on the shape worn now.
+
+- `shape [names=[...]]` -- the worn shape's sliders: `sliders` is a list of `id`, `name` (the viewer's own,
+  e.g. `breast size`), `label` (as the editor shows it, `Breast Size`), `tab` (body, head, eyes, ears, nose, mouth, chin, torso, legs), `value` (where the
+  slider stands, 0 to 100, as the editor shows it) and `weight`, `min`, `max` (what the shape keeps). Also
+  `item` (the shape's inventory id: keep it to wear the shape again), `modifiable`, `copyable`, `unsaved`.
+  Only the sliders the editor shows for a body of the avatar's sex. Nothing else of the avatar is told.
+- `shape_set sliders={"Breast Size":70,"37":55} [weights=true] [save=true | save_as=NAME [folder=...]]` --
+  moves sliders, by id, or by name or label whatever the capitals, to a place from 0 to 100 (`weights=true`: to a weight between min and
+  max). All are checked before any is moved. Seen at once in this viewer, and `fit` measures against it.
+  Not saved, the avatar stays "being edited", as with the editor open: nobody else sees the change, and what
+  the avatar looks like is not sent on until `shape_save` or `shape_revert`. So end with one of them.
+- `shape_save [as=NAME [folder=...]]` -- saves what was moved into the worn shape, or as a new shape that is
+  then the one worn (in the old one's folder, or moved to `folder`). Replies the worn `item` (and `was`).
+- `shape_revert` -- the sliders back where the shape was last saved.
+- `shape_wear item=ID-or-PATH` -- wears a shape from the inventory in place of the worn one. Sliders moved
+  and not saved are dropped (`dropped_unsaved`).
+- `shape_new name=NAME [folder=...]` -- a new shape, the viewer's default one, made and worn: for when the
+  worn shape cannot be modified or copied.
+
+Four test bodies from the one worn: `shape` (keep `item`), then for each `shape_set sliders={...}
+save_as="test slim" folder="Body Parts/test shapes"`; afterwards `shape_wear item=...` each in turn, and at the
+end the first `item` again.
+
+## The inventory
+
+A folder or an item is said by its id, or by its path from the top of the inventory: `Clothing/Summer/blue
+dress` (`/` alone is the top; capitals matter only when two names differ by them; of a folder of the inventory's own
+and a folder of yours with the same name, the name means the inventory's own; otherwise two things of one name,
+or one with a `/` in its name, are said by id). Replies carry `item` or `folder` (ids) and `path`.
+
+- `inv_list folder=... [depth=1..4]` -- what is in a folder: `folders` and `items`, each item with `name`,
+  `type` (shape, skin, shirt, alpha..., object, texture, notecard...), `worn`, `link_to` and `may` (c, m, t:
+  what you may do with it: copy, modify, transfer). At most 2000 entries (`more` says it was cut short).
+- `inv_find folder=... name=TEXT [exact=true] [type=shape|object|folder|...]` -- what in a folder, and in all
+  inside it, has TEXT in its name. At most 200.
+- `inv_mkdir folder=... name=NAME` -- a new folder in a folder (one of that name already there is answered
+  instead, `was_there`).
+- `inv_copy item=... to=FOLDER [name=NEW NAME]` -- a copy of an item (not of a folder, nor of a link).
+- `inv_move item=... to=FOLDER` -- an item or a folder moved. To the Trash is how something is thrown away
+  (nothing is ever purged from here); what is worn is taken off first.
+- `inv_rename item=... name=NEW NAME` -- an item or a folder renamed.
+- `inv_wear item=... [replace=true]` -- wears clothing, a body part or an object (added to what is worn
+  unless `replace`; a body part always replaces). An object's reply has `object`, its id in the world.
+- `inv_takeoff item=...` -- takes clothing or an object off.
+
+What these never do, because an account may be private: a listing or a search is of the folder it is told and
+never of the whole inventory (the top is listed one deep only, and never searched); calling cards, which are
+named after other people, are left out of both; nothing says whose inventory it is, who made a thing or who
+had it before.

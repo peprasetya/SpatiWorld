@@ -202,7 +202,10 @@ private:
     // Save Wearables
     //--------------------------------------------------------------------
 public:
-    void            saveWearableAs(const LLWearableType::EType type, const U32 index, const std::string& new_name, const std::string& description, bool save_in_lost_and_found);
+    // <SpatiWorld> edit_after: the appearance editor is opened on the new item, as its own
+    // "Save As" has it; false leaves it shut (the coding tool's bridge).
+    void            saveWearableAs(const LLWearableType::EType type, const U32 index, const std::string& new_name, const std::string& description, bool save_in_lost_and_found, bool edit_after = true);
+    // </SpatiWorld>
     // </FS:Ansariel> [Legacy Bake]
     //void          saveWearable(const LLWearableType::EType type, const U32 index,
     void            saveWearable(const LLWearableType::EType type, const U32 index, bool send_update = true,
@@ -313,7 +316,11 @@ private:
             CALL_RECOVERDONE = 2,
             CALL_CREATESTANDARDDONE = 4,
             CALL_MAKENEWOUTFITDONE = 8,
-            CALL_WEARITEM = 16
+            CALL_WEARITEM = 16,
+            // <SpatiWorld> Worn as CALL_WEARITEM wears it, the appearance editor left shut: for
+            // a shape saved under a new name by the coding tool's bridge, with no editor open.
+            CALL_WEARITEM_QUIETLY = 32
+            // </SpatiWorld>
         };
 
         AddWearableToAgentInventoryCallback(LLPointer<LLRefCount> cb,

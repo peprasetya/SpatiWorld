@@ -30,6 +30,16 @@
 
 #include "fscommon.h"
 #include "llagent.h"
+#include "llagentwearables.h"
+#include "llappearancemgr.h"
+#include "lldbstrings.h"
+#include "llfloatersidepanelcontainer.h"
+#include "llfoldertype.h"
+#include "llinventorymodelbackgroundfetch.h"
+#include "llsidepanelappearance.h"
+#include "llviewervisualparam.h"
+#include "llviewerwearable.h"
+#include "llwearabletype.h"
 #include "llagentui.h"
 #include "llviewercamera.h"
 #include "llagentcamera.h"
@@ -80,6 +90,8 @@
 #include "vjlocalmesh.h"
 
 #include <boost/json.hpp>
+
+#include <cmath>
 
 #include <deque>
 #include <functional>
@@ -2991,6 +3003,1387 @@ void doUpload(const Asker& asker, const LLSD& request)
     answer(asker, reply);
 }
 
+//-------------------------------------------------------------------------------------------------
+// The body's shape, and the inventory.
+//
+// An account may be a private one. Nothing here says whose inventory it is; a listing or a search
+// is of the folder asked for and never of everything; calling cards, which are named after other
+// people, are left out; and a shape is told as its sliders and nothing else.
+
+// To `places` decimals, as the nearest double, so that 2.8 is told as 2.8.
+F64 rounded(F64 value, S32 places)
+{
+    const F64 scale = std::pow(10.0, places);
+    return std::round(value * scale) / scale;
+}
+
+LLViewerWearable* wornShape(std::string& why)
+{
+    if (!gAgentWearables.areWearablesLoaded())
+    {
+        why = "what is worn is not loaded yet";
+        return nullptr;
+    }
+    LLViewerWearable* shape = gAgentWearables.getViewerWearable(LLWearableType::WT_SHAPE, 0);
+    if (!shape)
+    {
+        why = "no shape is worn";
+    }
+    return shape;
+}
+
+// The sliders the appearance editor shows for a shape: the ones that can be moved, in one of its
+// tabs, for a body of the avatar's sex.
+std::vector<LLViewerVisualParam*> shapeSliders(LLViewerWearable* shape)
+{
+    std::vector<LLViewerVisualParam*> sliders;
+    LLWearable::visual_param_vec_t params;
+    shape->getVisualParams(params);
+    const ESex sex = gAgentAvatarp->getSex();
+    for (LLVisualParam* each : params)
+    {
+        LLViewerVisualParam* param = static_cast<LLViewerVisualParam*>(each);
+        if (param->getID() != -1 && param->isTweakable() && (param->getSex() & sex)
+            && param->getEditGroup().compare(0, 6, "shape_") == 0)
+        {
+            sliders.push_back(param);
+        }
+    }
+    std::sort(sliders.begin(), sliders.end(),
+              [](LLViewerVisualParam* a, LLViewerVisualParam* b) { return a->getID() < b->getID(); });
+    return sliders;
+}
+
+// A slider as the editor shows it: `value` is where it stands from 0 to 100, `weight` what the
+// shape keeps for it.
+LLSD sliderOf(LLViewerVisualParam* param)
+{
+    LLSD slider;
+    slider["id"] = param->getID();
+    slider["name"] = param->getName();
+    if (!param->getDisplayName().empty() && param->getDisplayName() != param->getName())
+    {
+        slider["label"] = param->getDisplayName();
+    }
+    slider["tab"] = param->getEditGroup().substr(6);
+    const F32 low = param->getMinWeight(), high = param->getMaxWeight();
+    slider["value"] = rounded(high > low ? (param->getWeight() - low) / (high - low) * 100.f : 0.f, 2);
+    slider["weight"] = rounded(param->getWeight(), 4);
+    slider["min"] = rounded(low, 4);
+    slider["max"] = rounded(high, 4);
+    return slider;
+}
+
+// A slider by its number, or by its name or label whatever the capitals.
+LLViewerVisualParam* findSlider(const std::vector<LLViewerVisualParam*>& sliders, const std::string& key, std::string& why)
+{
+    if (!key.empty() && key.find_first_not_of("0123456789") == std::string::npos)
+    {
+        const S32 id = atoi(key.c_str());
+        for (LLViewerVisualParam* param : sliders)
+        {
+            if (param->getID() == id)
+            {
+                return param;
+            }
+        }
+        why = "the shape has no slider " + key;
+        return nullptr;
+    }
+    std::vector<LLViewerVisualParam*> found;
+    for (LLViewerVisualParam* param : sliders)
+    {
+        if (LLStringUtil::compareInsensitive(param->getName(), key) == 0
+            || LLStringUtil::compareInsensitive(param->getDisplayName(), key) == 0)
+        {
+            found.push_back(param);
+        }
+    }
+    if (found.size() == 1)
+    {
+        return found[0];
+    }
+    if (found.empty())
+    {
+        why = "the shape has no slider '" + key + "'";
+        return nullptr;
+    }
+    why = "more than one slider is '" + key + "': say which by id (";
+    for (LLViewerVisualParam* param : found)
+    {
+        why += llformat("%d ", param->getID());
+    }
+    why.back() = ')';
+    return nullptr;
+}
+
+// Sliders moved and not yet saved are held the way the appearance editor holds them: the avatar
+// is being edited, so what the region says it looks like does not undo them, and nothing is sent
+// of how it looks until that ends. True while that is this bridge's doing and not the editor's.
+bool sShapeEditing = false;
+
+void beginShapeEdit()
+{
+    if (!gAgentAvatarp->isEditingAppearance())
+    {
+        LLVOAvatarSelf::onCustomizeStart(true);
+        sShapeEditing = true;
+    }
+}
+
+void endShapeEdit()
+{
+    if (sShapeEditing && gAgentAvatarp->isEditingAppearance())
+    {
+        LLVOAvatarSelf::onCustomizeEnd(true);
+    }
+    sShapeEditing = false;
+}
+
+// The editor's own sliders, should it be open, follow.
+void refreshShapeEditor()
+{
+    if (LLSidepanelAppearance* panel = dynamic_cast<LLSidepanelAppearance*>(LLFloaterSidePanelContainer::findPanel("appearance")))
+    {
+        panel->updateScrollingPanelList();
+    }
+}
+
+LLSD shapeState(LLViewerWearable* shape)
+{
+    LLSD state;
+    state["item"] = shape->getItemID();
+    state["modifiable"] = gAgentWearables.isWearableModifiable(LLWearableType::WT_SHAPE, 0);
+    state["copyable"] = gAgentWearables.isWearableCopyable(LLWearableType::WT_SHAPE, 0);
+    state["unsaved"] = shape->isDirty();
+    return state;
+}
+
+void doShape(const Asker& asker, const LLSD& request)
+{
+    std::string why;
+    LLViewerWearable* shape = wornShape(why);
+    if (!shape)
+    {
+        fail(asker, why);
+        return;
+    }
+    const std::vector<LLViewerVisualParam*> sliders = shapeSliders(shape);
+    LLSD list = LLSD::emptyArray();
+    const LLSD& names = request["names"];
+    if (names.isArray() && names.size() > 0)
+    {
+        for (LLSD::array_const_iterator it = names.beginArray(); it != names.endArray(); ++it)
+        {
+            LLViewerVisualParam* param = findSlider(sliders, it->asString(), why);
+            if (!param)
+            {
+                fail(asker, why);
+                return;
+            }
+            list.append(sliderOf(param));
+        }
+    }
+    else
+    {
+        for (LLViewerVisualParam* param : sliders)
+        {
+            list.append(sliderOf(param));
+        }
+    }
+    LLSD reply = shapeState(shape);
+    reply["sliders"] = list;
+    answer(asker, reply);
+}
+
+// Saved as the editor's Save and Save As save it. `reply` is what is already known to tell.
+void saveShape(const Asker& asker, const std::string& as_name, const LLUUID& folder, LLSD reply)
+{
+    std::string why;
+    LLViewerWearable* shape = wornShape(why);
+    if (!shape)
+    {
+        fail(asker, why);
+        return;
+    }
+    const LLWearableType::EType type = LLWearableType::WT_SHAPE;
+    const LLUUID old_item = shape->getItemID();
+    // The link to it among what is worn, and what that link says of it.
+    LLInventoryItem* link_item = nullptr;
+    std::string description;
+    LLInventoryModel::item_array_t links = LLAppearanceMgr::instance().findCOFItemLinks(old_item);
+    if (!links.empty())
+    {
+        link_item = links.at(0).get();
+        if (link_item && link_item->getIsLinkType())
+        {
+            description = link_item->getActualDescription();
+        }
+    }
+
+    if (as_name.empty())
+    {
+        if (!shape->isDirty())
+        {
+            endShapeEdit();
+            reply["item"] = old_item;
+            reply["saved"] = false; // Nothing to save.
+            reply["unsaved"] = false;
+            answer(asker, reply);
+            return;
+        }
+        if (!gAgentWearables.isWearableModifiable(type, 0))
+        {
+            fail(asker, "the worn shape cannot be modified");
+            return;
+        }
+        beginShapeEdit();
+        if (link_item)
+        {
+            // Another link in place of the old one, so that what bakes the avatar's looks hears
+            // of the change.
+            LLInventoryObject::const_object_list_t links_to_make;
+            links_to_make.push_back(LLConstPointer<LLInventoryObject>(link_item));
+            link_inventory_array(LLAppearanceMgr::instance().getCOF(), links_to_make, gAgentAvatarp->mEndCustomizeCallback);
+            remove_inventory_item(link_item->getUUID(), gAgentAvatarp->mEndCustomizeCallback);
+        }
+        gAgentWearables.saveWearable(type, 0, true, "");
+        waitFor(30.f,
+                [old_item, type]()
+                {
+                    LLViewerInventoryItem* item = gInventory.getItem(old_item);
+                    LLViewerWearable* worn = gAgentWearables.getViewerWearable(type, 0);
+                    return item && worn && worn->getItemID() == old_item && item->getAssetUUID() == worn->getAssetID();
+                },
+                [asker, reply, old_item](bool late) mutable
+                {
+                    endShapeEdit();
+                    reply["item"] = old_item;
+                    reply["saved"] = true;
+                    // Sent either way; late, the inventory has not yet said the item is the new one.
+                    reply["confirmed"] = !late;
+                    reply["unsaved"] = false;
+                    answer(asker, reply);
+                });
+        return;
+    }
+
+    if (as_name.size() > (size_t)DB_INV_ITEM_NAME_STR_LEN)
+    {
+        fail(asker, "a name is 63 characters at most");
+        return;
+    }
+    if (!gAgentWearables.isWearableCopyable(type, 0))
+    {
+        fail(asker, "the worn shape cannot be copied");
+        return;
+    }
+    beginShapeEdit();
+    LLAppearanceMgr::instance().removeCOFItemLinks(old_item, gAgentAvatarp->mEndCustomizeCallback);
+    gAgentWearables.saveWearableAs(type, 0, as_name, description, false, false);
+    waitFor(30.f,
+            [old_item, type]()
+            {
+                const LLUUID now_worn = gAgentWearables.getWearableItemID(type, 0);
+                return now_worn.notNull() && now_worn != old_item && LLAppearanceMgr::instance().isLinkedInCOF(now_worn);
+            },
+            [asker, reply, old_item, folder, type](bool late) mutable
+            {
+                const LLUUID now_worn = gAgentWearables.getWearableItemID(type, 0);
+                if (late && (now_worn.isNull() || now_worn == old_item))
+                {
+                    // The old one is worn still: its link back among what is worn.
+                    if (!LLAppearanceMgr::instance().isLinkedInCOF(old_item))
+                    {
+                        LLAppearanceMgr::instance().addCOFItemLink(old_item, gAgentAvatarp->mEndCustomizeCallback);
+                    }
+                    endShapeEdit();
+                    fail(asker, "the new shape was not made in time");
+                    return;
+                }
+                endShapeEdit();
+                LLViewerInventoryItem* item = gInventory.getItem(now_worn);
+                if (item && folder.notNull() && item->getParentUUID() != folder)
+                {
+                    gInventory.changeItemParent(item, folder, false);
+                }
+                reply["item"] = now_worn;
+                reply["was"] = old_item;
+                reply["saved"] = true;
+                reply["unsaved"] = false;
+                answer(asker, reply);
+            });
+}
+
+//-------------------------------------------------------------------------------------------------
+// The inventory.
+
+bool hiddenItem(const LLViewerInventoryItem* item)
+{
+    return item->getType() == LLAssetType::AT_CALLINGCARD;
+}
+
+bool inOwnInventory(const LLUUID& id)
+{
+    const LLUUID& root = gInventory.getRootFolderID();
+    return id == root || gInventory.isObjectDescendentOf(id, root);
+}
+
+// Where something is, from the top of the inventory: "Clothing/Summer".
+std::string pathOf(const LLUUID& id)
+{
+    const LLUUID& root = gInventory.getRootFolderID();
+    std::string path;
+    LLUUID at = id;
+    for (S32 guard = 0; guard < 64 && at.notNull() && at != root; ++guard)
+    {
+        const LLInventoryObject* object = gInventory.getObject(at);
+        if (!object)
+        {
+            break;
+        }
+        path = path.empty() ? object->getName() : object->getName() + "/" + path;
+        at = object->getParentUUID();
+    }
+    return path;
+}
+
+using Found = std::function<void(const LLUUID& id, bool folder)>;
+
+// Down a path, a name at a time. A folder whose contents have not come yet is asked for, once.
+void walkPath(const Asker& asker, std::shared_ptr<std::vector<std::string>> parts, size_t index, LLUUID at, bool fetched, Found then)
+{
+    while (index < parts->size())
+    {
+        const std::string& want = (*parts)[index];
+        const bool last = index + 1 == parts->size();
+        LLInventoryModel::cat_array_t* cats = nullptr;
+        LLInventoryModel::item_array_t* items = nullptr;
+        gInventory.getDirectDescendentsOf(at, cats, items);
+        // Named exactly, or else whatever the capitals.
+        std::vector<std::pair<LLUUID, bool>> exact, loose;
+        auto look = [&](const LLUUID& id, const std::string& name, bool folder)
+        {
+            if (name == want)
+            {
+                exact.emplace_back(id, folder);
+            }
+            else if (LLStringUtil::compareInsensitive(name, want) == 0)
+            {
+                loose.emplace_back(id, folder);
+            }
+        };
+        if (cats)
+        {
+            for (const LLPointer<LLViewerInventoryCategory>& cat : *cats)
+            {
+                look(cat->getUUID(), cat->getName(), true);
+            }
+        }
+        if (last && items)
+        {
+            for (const LLPointer<LLViewerInventoryItem>& item : *items)
+            {
+                if (!hiddenItem(item))
+                {
+                    look(item->getUUID(), item->getName(), false);
+                }
+            }
+        }
+        std::vector<std::pair<LLUUID, bool>> found = exact.empty() ? loose : exact;
+        if (found.size() > 1)
+        {
+            // A folder of the inventory's own (Body Parts, Objects...) with others named the same,
+            // yours or a stray second one of that kind: the name means the one the viewer itself
+            // uses for that kind.
+            std::vector<std::pair<LLUUID, bool>> own;
+            for (const auto& each : found)
+            {
+                const LLViewerInventoryCategory* cat = each.second ? gInventory.getCategory(each.first) : nullptr;
+                if (cat && LLFolderType::lookupIsProtectedType(cat->getPreferredType())
+                    && gInventory.findCategoryUUIDForType(cat->getPreferredType()) == each.first)
+                {
+                    own.push_back(each);
+                }
+            }
+            if (own.size() == 1)
+            {
+                found = own;
+            }
+        }
+        const std::string where = at == gInventory.getRootFolderID() ? "the top of the inventory" : "'" + pathOf(at) + "'";
+        if (found.size() == 1)
+        {
+            if (!found[0].second)
+            {
+                then(found[0].first, false);
+                return;
+            }
+            at = found[0].first;
+            ++index;
+            fetched = false;
+            continue;
+        }
+        if (found.size() > 1)
+        {
+            fail(asker, llformat("%d things are named '%s' in ", (S32)found.size(), want.c_str()) + where + ": say which by its id");
+            return;
+        }
+        if (!fetched && !gInventory.isCategoryComplete(at))
+        {
+            LLInventoryModelBackgroundFetch::instance().start(at, false);
+            waitFor(20.f, [at]() { return gInventory.isCategoryComplete(at); },
+                    [asker, parts, index, at, then](bool) { walkPath(asker, parts, index, at, true, then); });
+            return;
+        }
+        fail(asker, "no '" + want + "' in " + where);
+        return;
+    }
+    then(at, true);
+}
+
+// A folder or an item, said by its id or by its path from the top of the inventory
+// ("Clothing/Summer/blue dress"; "/" alone is the top).
+void findInInventory(const Asker& asker, const LLSD& what, const std::string& key, Found then)
+{
+    const std::string text = what.asString();
+    if (text.empty())
+    {
+        fail(asker, "which? " + key + "=PATH from the top of the inventory, or an id");
+        return;
+    }
+    if (LLUUID::validate(text))
+    {
+        const LLUUID id(text);
+        if (gInventory.getCategory(id))
+        {
+            then(id, true);
+        }
+        else if (LLViewerInventoryItem* item = gInventory.getItem(id); item && !hiddenItem(item))
+        {
+            then(id, false);
+        }
+        else
+        {
+            fail(asker, "nothing in the inventory has the id " + text);
+        }
+        return;
+    }
+    auto parts = std::make_shared<std::vector<std::string>>();
+    size_t from = 0;
+    while (from <= text.size())
+    {
+        size_t to = text.find('/', from);
+        if (to == std::string::npos)
+        {
+            to = text.size();
+        }
+        std::string part = text.substr(from, to - from);
+        LLStringUtil::trim(part);
+        if (!part.empty())
+        {
+            parts->push_back(part);
+        }
+        from = to + 1;
+    }
+    if (!parts->empty() && LLStringUtil::compareInsensitive(parts->front(), "My Inventory") == 0)
+    {
+        parts->erase(parts->begin());
+    }
+    walkPath(asker, parts, 0, gInventory.getRootFolderID(), false, then);
+}
+
+// A folder of your own that things can be put in.
+void findOwnFolder(const Asker& asker, const LLSD& what, const std::string& key, std::function<void(const LLUUID&)> then)
+{
+    findInInventory(asker, what, key,
+                    [asker, key, then](const LLUUID& id, bool folder)
+                    {
+                        if (!folder)
+                        {
+                            fail(asker, key + " is an item, not a folder");
+                        }
+                        else if (!inOwnInventory(id))
+                        {
+                            fail(asker, key + " is not in your own inventory");
+                        }
+                        else if (id == LLAppearanceMgr::instance().getCOF()
+                                 || gInventory.isObjectDescendentOf(id, LLAppearanceMgr::instance().getCOF()))
+                        {
+                            fail(asker, "what is worn is kept by wearing and taking off, not by putting things in its folder");
+                        }
+                        else
+                        {
+                            then(id);
+                        }
+                    });
+}
+
+// The contents of a folder (and of all inside it, if asked) fetched, or as much as came in time.
+void fetchThen(const LLUUID& id, bool all_inside, F32 seconds, std::function<void(bool complete)> then)
+{
+    auto complete = [id, all_inside]()
+    {
+        if (!gInventory.isCategoryComplete(id))
+        {
+            return false;
+        }
+        if (all_inside)
+        {
+            LLInventoryModel::cat_array_t cats;
+            LLInventoryModel::item_array_t items;
+            gInventory.collectDescendents(id, cats, items, LLInventoryModel::INCLUDE_TRASH);
+            for (const LLPointer<LLViewerInventoryCategory>& cat : cats)
+            {
+                if (!gInventory.isCategoryComplete(cat->getUUID()))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    if (complete())
+    {
+        then(true);
+        return;
+    }
+    LLInventoryModelBackgroundFetch::instance().start(id, all_inside);
+    auto next_look = std::make_shared<F64>(0.0);
+    waitFor(seconds,
+            [complete, next_look]()
+            {
+                if (now() < *next_look)
+                {
+                    return false;
+                }
+                *next_look = now() + 0.25;
+                return complete();
+            },
+            [then](bool late) { then(!late); });
+}
+
+LLSD itemEntry(LLViewerInventoryItem* item)
+{
+    LLSD entry;
+    entry["item"] = item->getUUID();
+    entry["name"] = item->getName();
+    const char* type = LLAssetType::lookup(item->getType());
+    entry["type"] = item->isWearableType() ? LLWearableType::getInstance()->getTypeName(item->getWearableType())
+                                           : std::string(type ? type : "?");
+    if (item->getIsLinkType())
+    {
+        entry["link_to"] = item->getLinkedUUID();
+    }
+    if (get_is_item_worn(item->getUUID()))
+    {
+        entry["worn"] = true;
+    }
+    // What you may do with it: copy, modify, transfer.
+    const LLPermissions& perms = item->getPermissions();
+    std::string may;
+    if (perms.allowCopyBy(gAgent.getID(), gAgent.getGroupID()))
+    {
+        may += 'c';
+    }
+    if (perms.allowModifyBy(gAgent.getID(), gAgent.getGroupID()))
+    {
+        may += 'm';
+    }
+    if (perms.allowOperationBy(PERM_TRANSFER, gAgent.getID()))
+    {
+        may += 't';
+    }
+    entry["may"] = may;
+    return entry;
+}
+
+// A folder's contents, `depth` folders down. `left` is how many more entries will be told.
+LLSD folderEntry(const LLUUID& id, S32 depth, S32& left)
+{
+    LLSD entry;
+    entry["folder"] = id;
+    if (LLViewerInventoryCategory* cat = gInventory.getCategory(id))
+    {
+        entry["name"] = cat->getName();
+    }
+    if (depth <= 0)
+    {
+        return entry;
+    }
+    LLInventoryModel::cat_array_t* cats = nullptr;
+    LLInventoryModel::item_array_t* items = nullptr;
+    gInventory.getDirectDescendentsOf(id, cats, items);
+    LLSD folders = LLSD::emptyArray(), contents = LLSD::emptyArray();
+    if (cats)
+    {
+        for (const LLPointer<LLViewerInventoryCategory>& cat : *cats)
+        {
+            if (left-- <= 0)
+            {
+                break;
+            }
+            folders.append(folderEntry(cat->getUUID(), depth - 1, left));
+        }
+    }
+    if (items)
+    {
+        for (const LLPointer<LLViewerInventoryItem>& item : *items)
+        {
+            if (hiddenItem(item))
+            {
+                continue;
+            }
+            if (left-- <= 0)
+            {
+                break;
+            }
+            contents.append(itemEntry(item));
+        }
+    }
+    entry["folders"] = folders;
+    entry["items"] = contents;
+    if (!gInventory.isCategoryComplete(id))
+    {
+        entry["complete"] = false;
+    }
+    return entry;
+}
+
+constexpr S32 LIST_MOST = 2000;
+constexpr S32 FIND_MOST = 200;
+
+void doInvList(const Asker& asker, const LLSD& request)
+{
+    const S32 depth = request.has("depth") ? llclamp((S32)request["depth"].asInteger(), 1, 4) : 1;
+    findInInventory(asker, request["folder"], "folder",
+                    [asker, depth](const LLUUID& id, bool folder)
+                    {
+                        if (!folder)
+                        {
+                            fail(asker, "folder is an item, not a folder");
+                            return;
+                        }
+                        if (id == gInventory.getRootFolderID() && depth > 1)
+                        {
+                            fail(asker, "the whole inventory is not listed: name a folder in it (the top itself only one deep)");
+                            return;
+                        }
+                        fetchThen(id, depth > 1, 20.f,
+                                  [asker, id, depth](bool complete)
+                                  {
+                                      S32 left = LIST_MOST;
+                                      LLSD reply = folderEntry(id, depth, left);
+                                      reply["path"] = pathOf(id);
+                                      if (!complete)
+                                      {
+                                          reply["complete"] = false; // Not all of it came in time.
+                                      }
+                                      if (left < 0)
+                                      {
+                                          reply["more"] = true; // Cut short: ask for a folder inside it.
+                                      }
+                                      answer(asker, reply);
+                                  });
+                    });
+}
+
+void doInvFind(const Asker& asker, const LLSD& request)
+{
+    std::string name = request["name"].asString();
+    LLStringUtil::trim(name);
+    if (name.empty())
+    {
+        fail(asker, "find what? name=TEXT (part of a name; exact=true for the whole of it)");
+        return;
+    }
+    const bool exact = request["exact"].asBoolean();
+    const std::string type = request["type"].asString();
+    findInInventory(asker, request["folder"], "folder",
+                    [asker, name, exact, type](const LLUUID& id, bool folder)
+                    {
+                        if (!folder)
+                        {
+                            fail(asker, "folder is an item, not a folder");
+                            return;
+                        }
+                        if (id == gInventory.getRootFolderID())
+                        {
+                            fail(asker, "a search is of a folder you name, never of the whole inventory");
+                            return;
+                        }
+                        fetchThen(id, true, 30.f,
+                                  [asker, id, name, exact, type](bool complete)
+                                  {
+                                      std::string wanted = name;
+                                      LLStringUtil::toLower(wanted);
+                                      auto matches = [&](const std::string& has)
+                                      {
+                                          std::string lower = has;
+                                          LLStringUtil::toLower(lower);
+                                          return exact ? lower == wanted : lower.find(wanted) != std::string::npos;
+                                      };
+                                      LLInventoryModel::cat_array_t cats;
+                                      LLInventoryModel::item_array_t items;
+                                      gInventory.collectDescendents(id, cats, items, LLInventoryModel::INCLUDE_TRASH);
+                                      LLSD found = LLSD::emptyArray();
+                                      bool more = false;
+                                      if (type.empty() || type == "folder")
+                                      {
+                                          for (const LLPointer<LLViewerInventoryCategory>& cat : cats)
+                                          {
+                                              if (matches(cat->getName()))
+                                              {
+                                                  if (found.size() >= FIND_MOST)
+                                                  {
+                                                      more = true;
+                                                      break;
+                                                  }
+                                                  LLSD entry;
+                                                  entry["folder"] = cat->getUUID();
+                                                  entry["name"] = cat->getName();
+                                                  entry["path"] = pathOf(cat->getUUID());
+                                                  found.append(entry);
+                                              }
+                                          }
+                                      }
+                                      if (type != "folder")
+                                      {
+                                          for (const LLPointer<LLViewerInventoryItem>& item : items)
+                                          {
+                                              if (hiddenItem(item) || !matches(item->getName()))
+                                              {
+                                                  continue;
+                                              }
+                                              LLSD entry = itemEntry(item);
+                                              if (!type.empty() && entry["type"].asString() != type)
+                                              {
+                                                  continue;
+                                              }
+                                              if (found.size() >= FIND_MOST)
+                                              {
+                                                  more = true;
+                                                  break;
+                                              }
+                                              entry["path"] = pathOf(item->getUUID());
+                                              found.append(entry);
+                                          }
+                                      }
+                                      LLSD reply;
+                                      reply["found"] = found;
+                                      reply["folder"] = id;
+                                      if (!complete)
+                                      {
+                                          reply["complete"] = false;
+                                      }
+                                      if (more)
+                                      {
+                                          reply["more"] = true;
+                                      }
+                                      answer(asker, reply);
+                                  });
+                    });
+}
+
+void doInvMkdir(const Asker& asker, const LLSD& request)
+{
+    std::string name = request["name"].asString();
+    LLStringUtil::trim(name);
+    if (name.empty() || name.size() > (size_t)DB_INV_ITEM_NAME_STR_LEN)
+    {
+        fail(asker, "name=NAME for the new folder (63 characters at most), folder=the one it goes in");
+        return;
+    }
+    findOwnFolder(asker, request["folder"], "folder",
+                  [asker, name](const LLUUID& parent)
+                  {
+                      // One of that name there already is the one meant.
+                      LLInventoryModel::cat_array_t* cats = nullptr;
+                      LLInventoryModel::item_array_t* items = nullptr;
+                      gInventory.getDirectDescendentsOf(parent, cats, items);
+                      if (cats)
+                      {
+                          for (const LLPointer<LLViewerInventoryCategory>& cat : *cats)
+                          {
+                              if (cat->getName() == name)
+                              {
+                                  LLSD reply;
+                                  reply["folder"] = cat->getUUID();
+                                  reply["path"] = pathOf(cat->getUUID());
+                                  reply["was_there"] = true;
+                                  answer(asker, reply);
+                                  return;
+                              }
+                          }
+                      }
+                      auto made = std::make_shared<LLUUID>();
+                      auto done = std::make_shared<bool>(false);
+                      gInventory.createNewCategory(parent, LLFolderType::FT_NONE, name,
+                                                   [made, done](const LLUUID& id)
+                                                   {
+                                                       *made = id;
+                                                       *done = true;
+                                                   });
+                      waitFor(20.f, [done]() { return *done; },
+                              [asker, made](bool)
+                              {
+                                  if (made->isNull())
+                                  {
+                                      fail(asker, "the folder was not made");
+                                      return;
+                                  }
+                                  LLSD reply;
+                                  reply["folder"] = *made;
+                                  reply["path"] = pathOf(*made);
+                                  answer(asker, reply);
+                              });
+                  });
+}
+
+void doInvCopy(const Asker& asker, const LLSD& request)
+{
+    const std::string name = request["name"].asString();
+    if (name.size() > (size_t)DB_INV_ITEM_NAME_STR_LEN)
+    {
+        fail(asker, "a name is 63 characters at most");
+        return;
+    }
+    const LLSD to = request["to"];
+    findInInventory(asker, request["item"], "item",
+                    [asker, name, to](const LLUUID& id, bool folder)
+                    {
+                        if (folder)
+                        {
+                            fail(asker, "item is a folder: items are copied, one at a time");
+                            return;
+                        }
+                        findOwnFolder(asker, to, "to",
+                                      [asker, name, id](const LLUUID& to_id)
+                                      {
+                                          LLViewerInventoryItem* item = gInventory.getItem(id);
+                                          if (!item)
+                                          {
+                                              fail(asker, "the item is gone");
+                                              return;
+                                          }
+                                          if (item->getIsLinkType())
+                                          {
+                                              fail(asker, "that is a link: copy what it links to (link_to in a listing)");
+                                              return;
+                                          }
+                                          if (!item->getPermissions().allowCopyBy(gAgent.getID(), gAgent.getGroupID()))
+                                          {
+                                              fail(asker, "it cannot be copied");
+                                              return;
+                                          }
+                                          auto made = std::make_shared<LLUUID>();
+                                          auto done = std::make_shared<bool>(false);
+                                          LLPointer<LLInventoryCallback> cb = new LLBoostFuncInventoryCallback(
+                                              [made, done](const LLUUID& new_id)
+                                              {
+                                                  *made = new_id;
+                                                  *done = true;
+                                              });
+                                          copy_inventory_item(gAgent.getID(), item->getPermissions().getOwner(), item->getUUID(), to_id,
+                                                              name, cb);
+                                          waitFor(20.f, [done]() { return *done; },
+                                                  [asker, made](bool)
+                                                  {
+                                                      if (made->isNull())
+                                                      {
+                                                          fail(asker, "the copy was not made in time");
+                                                          return;
+                                                      }
+                                                      LLSD reply;
+                                                      reply["item"] = *made;
+                                                      reply["path"] = pathOf(*made);
+                                                      answer(asker, reply);
+                                                  });
+                                      });
+                    });
+}
+
+void doInvMove(const Asker& asker, const LLSD& request)
+{
+    const LLSD to = request["to"];
+    findInInventory(asker, request["item"], "item",
+                    [asker, to](const LLUUID& id, bool folder)
+                    {
+                        if (!inOwnInventory(id) || id == gInventory.getRootFolderID())
+                        {
+                            fail(asker, "only what is in your own inventory is moved");
+                            return;
+                        }
+                        findOwnFolder(asker, to, "to",
+                                      [asker, id, folder](const LLUUID& to_id)
+                                      {
+                                          const LLUUID trash = gInventory.findCategoryUUIDForType(LLFolderType::FT_TRASH);
+                                          const bool to_trash = to_id == trash || gInventory.isObjectDescendentOf(to_id, trash);
+                                          LLSD reply;
+                                          if (folder)
+                                          {
+                                              LLViewerInventoryCategory* cat = gInventory.getCategory(id);
+                                              if (!cat)
+                                              {
+                                                  fail(asker, "the folder is gone");
+                                                  return;
+                                              }
+                                              if (LLFolderType::lookupIsProtectedType(cat->getPreferredType()))
+                                              {
+                                                  fail(asker, "that is one of the inventory's own folders: it stays where it is");
+                                                  return;
+                                              }
+                                              if (to_id == id || gInventory.isObjectDescendentOf(to_id, id))
+                                              {
+                                                  fail(asker, "a folder does not go inside itself");
+                                                  return;
+                                              }
+                                              if (to_trash && !get_is_category_removable(&gInventory, id))
+                                              {
+                                                  fail(asker, "it cannot be thrown away (something in it is worn?)");
+                                                  return;
+                                              }
+                                              gInventory.changeCategoryParent(cat, to_id, false);
+                                              cat = gInventory.getCategory(id);
+                                              if (!cat || cat->getParentUUID() != to_id)
+                                              {
+                                                  fail(asker, "it was not moved: it is in a folder that is locked");
+                                                  return;
+                                              }
+                                              reply["folder"] = id;
+                                          }
+                                          else
+                                          {
+                                              LLViewerInventoryItem* item = gInventory.getItem(id);
+                                              if (!item)
+                                              {
+                                                  fail(asker, "the item is gone");
+                                                  return;
+                                              }
+                                              if (to_trash && get_is_item_worn(id))
+                                              {
+                                                  fail(asker, "it is worn: take it off before throwing it away");
+                                                  return;
+                                              }
+                                              gInventory.changeItemParent(item, to_id, false);
+                                              item = gInventory.getItem(id);
+                                              if (!item || item->getParentUUID() != to_id)
+                                              {
+                                                  fail(asker, "it was not moved: it is in a folder that is locked");
+                                                  return;
+                                              }
+                                              reply["item"] = id;
+                                          }
+                                          reply["path"] = pathOf(id);
+                                          answer(asker, reply);
+                                      });
+                    });
+}
+
+void doInvRename(const Asker& asker, const LLSD& request)
+{
+    std::string name = request["name"].asString();
+    LLStringUtil::trim(name);
+    if (name.empty() || name.size() > (size_t)DB_INV_ITEM_NAME_STR_LEN)
+    {
+        fail(asker, "name=NEW NAME (63 characters at most)");
+        return;
+    }
+    findInInventory(asker, request["item"], "item",
+                    [asker, name](const LLUUID& id, bool folder)
+                    {
+                        if (!inOwnInventory(id) || id == gInventory.getRootFolderID())
+                        {
+                            fail(asker, "only what is in your own inventory is renamed");
+                            return;
+                        }
+                        if (folder)
+                        {
+                            if (!get_is_category_renameable(&gInventory, id))
+                            {
+                                fail(asker, "that folder cannot be renamed");
+                                return;
+                            }
+                            rename_category(&gInventory, id, name);
+                        }
+                        else
+                        {
+                            LLViewerInventoryItem* item = gInventory.getItem(id);
+                            if (!item || !item->isFinished())
+                            {
+                                fail(asker, "the item has not loaded yet");
+                                return;
+                            }
+                            if (item->getName() != name)
+                            {
+                                LLSD updates;
+                                updates["name"] = name;
+                                update_inventory_item(id, updates, nullptr);
+                            }
+                        }
+                        waitFor(15.f,
+                                [id, name]()
+                                {
+                                    const LLInventoryObject* object = gInventory.getObject(id);
+                                    return object && object->getName() == name;
+                                },
+                                [asker, id, folder](bool late)
+                                {
+                                    if (late)
+                                    {
+                                        fail(asker, "it was not renamed in time");
+                                        return;
+                                    }
+                                    LLSD reply;
+                                    reply[folder ? "folder" : "item"] = id;
+                                    reply["path"] = pathOf(id);
+                                    answer(asker, reply);
+                                });
+                    });
+}
+
+// Worn as the inventory's own Wear and Add wear it. `shape_only`: nothing but a shape will do.
+void wearItem(const Asker& asker, const LLUUID& named, bool replace, bool shape_only)
+{
+    LLViewerInventoryItem* item = gInventory.getLinkedItem(named);
+    if (!item)
+    {
+        fail(asker, "the item is gone");
+        return;
+    }
+    const LLUUID id = item->getUUID();
+    const LLAssetType::EType type = item->getType();
+    const bool is_shape = type == LLAssetType::AT_BODYPART && item->getWearableType() == LLWearableType::WT_SHAPE;
+    if (shape_only && !is_shape)
+    {
+        fail(asker, "that is not a shape");
+        return;
+    }
+    if (type != LLAssetType::AT_CLOTHING && type != LLAssetType::AT_BODYPART && type != LLAssetType::AT_OBJECT)
+    {
+        fail(asker, "clothing, body parts and objects are worn; that is none of them");
+        return;
+    }
+    if (!inOwnInventory(id))
+    {
+        fail(asker, "only what is in your own inventory is worn");
+        return;
+    }
+    LLSD reply;
+    reply["item"] = id;
+    reply["worn"] = true;
+    if (get_is_item_worn(id))
+    {
+        reply["was_worn"] = true;
+        answer(asker, reply);
+        return;
+    }
+    if (!get_can_item_be_worn(id))
+    {
+        fail(asker, "it cannot be worn where it is (in the trash?)");
+        return;
+    }
+    if (type != LLAssetType::AT_OBJECT && !gAgentWearables.areWearablesLoaded())
+    {
+        fail(asker, "what is worn is not loaded yet");
+        return;
+    }
+    if (is_shape)
+    {
+        // Sliders moved and not saved were moved on the shape that now comes off, and go with it.
+        LLViewerWearable* worn = gAgentWearables.getViewerWearable(LLWearableType::WT_SHAPE, 0);
+        if (worn && worn->isDirty())
+        {
+            worn->revertValues();
+            reply["dropped_unsaved"] = true;
+        }
+        endShapeEdit();
+    }
+    LLAppearanceMgr::instance().wearItemOnAvatar(id, true, replace);
+    waitFor(30.f,
+            [id, type]()
+            {
+                return get_is_item_worn(id) && (type == LLAssetType::AT_OBJECT || gAgentWearables.areWearablesLoaded());
+            },
+            [asker, id, type, reply](bool late) mutable
+            {
+                if (late)
+                {
+                    fail(asker, "it was not worn in time");
+                    return;
+                }
+                if (type == LLAssetType::AT_OBJECT && isAgentAvatarValid())
+                {
+                    if (LLViewerObject* object = gAgentAvatarp->getWornAttachment(id))
+                    {
+                        reply["object"] = object->getID();
+                    }
+                }
+                answer(asker, reply);
+            });
+}
+
+void doInvWear(const Asker& asker, const LLSD& request)
+{
+    const bool replace = request["replace"].asBoolean();
+    findInInventory(asker, request["item"], "item",
+                    [asker, replace](const LLUUID& id, bool folder)
+                    {
+                        if (folder)
+                        {
+                            fail(asker, "item is a folder: items are worn, one at a time");
+                            return;
+                        }
+                        wearItem(asker, id, replace, false);
+                    });
+}
+
+void doInvTakeOff(const Asker& asker, const LLSD& request)
+{
+    findInInventory(asker, request["item"], "item",
+                    [asker](const LLUUID& named, bool folder)
+                    {
+                        LLViewerInventoryItem* item = folder ? nullptr : gInventory.getLinkedItem(named);
+                        if (!item)
+                        {
+                            fail(asker, folder ? "item is a folder: items are taken off, one at a time" : "the item is gone");
+                            return;
+                        }
+                        const LLUUID id = item->getUUID();
+                        LLSD reply;
+                        reply["item"] = id;
+                        reply["worn"] = false;
+                        if (!get_is_item_worn(id))
+                        {
+                            reply["was_worn"] = false;
+                            answer(asker, reply);
+                            return;
+                        }
+                        if (item->getType() == LLAssetType::AT_BODYPART)
+                        {
+                            fail(asker, "a body part is not taken off: wear another in its place");
+                            return;
+                        }
+                        LLAppearanceMgr::instance().removeItemFromAvatar(id);
+                        waitFor(20.f, [id]() { return !get_is_item_worn(id); },
+                                [asker, reply](bool late)
+                                {
+                                    if (late)
+                                    {
+                                        fail(asker, "it was not taken off in time");
+                                        return;
+                                    }
+                                    answer(asker, reply);
+                                });
+                    });
+}
+
+//-------------------------------------------------------------------------------------------------
+// The shape's own requests.
+
+void doShapeSet(const Asker& asker, const LLSD& request)
+{
+    std::string why;
+    LLViewerWearable* shape = wornShape(why);
+    if (!shape)
+    {
+        fail(asker, why);
+        return;
+    }
+    if (!gAgentWearables.isWearableModifiable(LLWearableType::WT_SHAPE, 0))
+    {
+        fail(asker, "the worn shape cannot be modified (shape_new makes and wears one that can)");
+        return;
+    }
+    const LLSD& wanted = request["sliders"];
+    if (!wanted.isMap() || wanted.size() == 0)
+    {
+        fail(asker, "sliders={\"name or id\": 0..100, ...}");
+        return;
+    }
+    const bool as_weights = request["weights"].asBoolean();
+    const std::vector<LLViewerVisualParam*> sliders = shapeSliders(shape);
+    // All of them found and in range before any is moved.
+    std::vector<std::pair<S32, F32>> moves;
+    for (LLSD::map_const_iterator it = wanted.beginMap(); it != wanted.endMap(); ++it)
+    {
+        LLViewerVisualParam* param = findSlider(sliders, it->first, why);
+        if (!param)
+        {
+            fail(asker, why);
+            return;
+        }
+        if (!it->second.isReal() && !it->second.isInteger())
+        {
+            fail(asker, "'" + it->first + "' wants a number");
+            return;
+        }
+        const F32 value = (F32)it->second.asReal();
+        const F32 low = param->getMinWeight(), high = param->getMaxWeight();
+        const F32 weight = as_weights ? value : low + (high - low) * value / 100.f;
+        const F32 slack = (high - low) * 0.0005f;
+        if (weight < low - slack || weight > high + slack)
+        {
+            fail(asker, as_weights ? llformat("'%s' goes from %g to %g", it->first.c_str(), low, high)
+                                   : "'" + it->first + "' goes from 0 to 100");
+            return;
+        }
+        moves.emplace_back(param->getID(), llclamp(weight, low, high));
+    }
+    const std::string save_as = request["save_as"].asString();
+    const bool save = request["save"].asBoolean();
+    auto apply = [asker, moves, save, save_as](const LLUUID& folder)
+    {
+        std::string gone;
+        LLViewerWearable* shape = wornShape(gone);
+        if (!shape)
+        {
+            fail(asker, gone);
+            return;
+        }
+        // As the editor's sliders do it.
+        beginShapeEdit();
+        for (const auto& move : moves)
+        {
+            shape->setVisualParamWeight(move.first, move.second, false);
+        }
+        shape->writeToAvatar(gAgentAvatarp);
+        gAgentAvatarp->updateVisualParams();
+        refreshShapeEditor();
+
+        LLSD reply;
+        LLSD set = LLSD::emptyArray();
+        for (const auto& move : moves)
+        {
+            if (LLVisualParam* param = shape->getVisualParam(move.first))
+            {
+                set.append(sliderOf(static_cast<LLViewerVisualParam*>(param)));
+            }
+        }
+        reply["set"] = set;
+        if (save || !save_as.empty())
+        {
+            saveShape(asker, save_as, folder, reply);
+            return;
+        }
+        reply["item"] = shape->getItemID();
+        reply["unsaved"] = shape->isDirty();
+        if (!shape->isDirty())
+        {
+            endShapeEdit(); // Back where it was saved: nothing to hold.
+        }
+        answer(asker, reply);
+    };
+    if (!save_as.empty() && request.has("folder"))
+    {
+        findOwnFolder(asker, request["folder"], "folder", apply);
+    }
+    else
+    {
+        apply(LLUUID::null);
+    }
+}
+
+void doShapeSave(const Asker& asker, const LLSD& request)
+{
+    const std::string as_name = request["as"].asString();
+    if (!as_name.empty() && request.has("folder"))
+    {
+        findOwnFolder(asker, request["folder"], "folder",
+                      [asker, as_name](const LLUUID& folder) { saveShape(asker, as_name, folder, LLSD()); });
+    }
+    else
+    {
+        saveShape(asker, as_name, LLUUID::null, LLSD());
+    }
+}
+
+void doShapeRevert(const Asker& asker, const LLSD&)
+{
+    std::string why;
+    LLViewerWearable* shape = wornShape(why);
+    if (!shape)
+    {
+        fail(asker, why);
+        return;
+    }
+    LLSD reply;
+    reply["item"] = shape->getItemID();
+    reply["reverted"] = shape->isDirty();
+    if (shape->isDirty())
+    {
+        // As the editor's Undo Changes.
+        shape->revertValues();
+        gAgentAvatarp->wearableUpdated(LLWearableType::WT_SHAPE, false);
+        shape->writeToAvatar(gAgentAvatarp);
+        gAgentAvatarp->updateVisualParams();
+        refreshShapeEditor();
+    }
+    endShapeEdit();
+    reply["unsaved"] = false;
+    answer(asker, reply);
+}
+
+void doShapeWear(const Asker& asker, const LLSD& request)
+{
+    findInInventory(asker, request["item"], "item",
+                    [asker](const LLUUID& id, bool folder)
+                    {
+                        if (folder)
+                        {
+                            fail(asker, "item is a folder, not a shape");
+                            return;
+                        }
+                        wearItem(asker, id, true, true);
+                    });
+}
+
+// A new shape, the viewer's default one, made and worn: for when the worn one cannot be modified
+// or copied.
+void doShapeNew(const Asker& asker, const LLSD& request)
+{
+    std::string name = request["name"].asString();
+    LLStringUtil::trim(name);
+    if (name.empty() || name.size() > (size_t)DB_INV_ITEM_NAME_STR_LEN)
+    {
+        fail(asker, "name=NAME for the new shape (63 characters at most)");
+        return;
+    }
+    auto make = [asker, name](const LLUUID& folder)
+    {
+        auto made = std::make_shared<LLUUID>();
+        auto done = std::make_shared<bool>(false);
+        // A null folder is the inventory's own Body Parts.
+        LLAgentWearables::createWearable(LLWearableType::WT_SHAPE, false, folder,
+                                         [made, done](const LLUUID& id)
+                                         {
+                                             *made = id;
+                                             *done = true;
+                                         });
+        waitFor(20.f, [done]() { return *done; },
+                [asker, name, made](bool)
+                {
+                    if (made->isNull())
+                    {
+                        fail(asker, "the shape was not made in time");
+                        return;
+                    }
+                    LLSD updates;
+                    updates["name"] = name;
+                    update_inventory_item(*made, updates, nullptr);
+                    wearItem(asker, *made, true, true);
+                });
+    };
+    if (request.has("folder"))
+    {
+        findOwnFolder(asker, request["folder"], "folder", make);
+    }
+    else
+    {
+        make(LLUUID::null);
+    }
+}
+
 void dispatch(U32 client, const std::string& line)
 {
     Asker asker;
@@ -3043,6 +4436,20 @@ void dispatch(U32 client, const std::string& line)
         { "local_anim", doLocalAnim },
         { "upload", doUpload },
         { "hud_faces", doHudFaces },
+        { "shape", doShape },
+        { "shape_set", doShapeSet },
+        { "shape_save", doShapeSave },
+        { "shape_revert", doShapeRevert },
+        { "shape_wear", doShapeWear },
+        { "shape_new", doShapeNew },
+        { "inv_list", doInvList },
+        { "inv_find", doInvFind },
+        { "inv_mkdir", doInvMkdir },
+        { "inv_copy", doInvCopy },
+        { "inv_move", doInvMove },
+        { "inv_rename", doInvRename },
+        { "inv_wear", doInvWear },
+        { "inv_takeoff", doInvTakeOff },
     };
     auto found = commands.find(command);
     if (found == commands.end())

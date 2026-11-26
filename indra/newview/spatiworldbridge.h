@@ -23,6 +23,11 @@
 // SpatiWorldBridge is set (Preferences > Firestorm > Build 1). One JSON request a line, one JSON
 // answer a line, matched by "id". It only ever touches objects you own, and it never speaks on
 // channel 0.
+//
+// It also moves the sliders of the shape you wear (shape, shape_set, shape_save...) and keeps your
+// inventory (inv_list, inv_find, inv_mkdir, inv_copy, inv_move, inv_rename, inv_wear, inv_takeoff):
+// a listing or a search is of a folder it is told, never of everything, and no name of anyone's
+// is told by either.
 class SpatiWorldBridge
 {
 public:
