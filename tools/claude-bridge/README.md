@@ -18,6 +18,26 @@ What the garment tools use most: `fit` (a worn rigged mesh measured against the 
 posed as if wholly on each joint), `probe` (where something worn hangs to, in a garment's file space),
 `local_mesh`, `local_texture`, `local_anim`, `snapshot`, `upload` (opens the window; the owner presses Upload).
 
+## The skin's weights under a garment
+
+`fit prim=ID weights=true [dry=true] [reach=0.06] [skip=[ids]] [only=[ids]] [classic=true]` -- besides what
+`fit` says, the body's own bone weights at each of the garment's points, so the garment can be weighted as the
+skin under it is. For each point (where it is now, before any push) the nearest skin within `reach` is found
+among the same bodies `fit` measures against (alpha-0 faces left out, `skip`/`only` as given), and the weights of
+that triangle's three corners are mixed by where on it the nearest skin point lies. Each corner's weights are
+decoded as the viewer's skinning decodes them (joint = the whole part, weight = the rest, normalised), the joints
+named from that body's own joint list.
+
+In the reply, in the order of `at` (which is given with `weights=true` even when `dry`):
+- `skin_joints` -- the joint names the entries use;
+- `skin` -- one entry per point: up to 8 `[joint index into skin_joints, weight]`, largest first, summing to 1;
+  empty where no skin is within reach, or where the nearest is the classic body (it carries no mesh weights);
+- `skin_d` -- the signed distance to that skin point (below zero: inside it; null: none in reach);
+- `skin_body` -- which of `bodies` it is, -1 for none or the classic body.
+
+Only values at the garment's own points come out: there is no command or option that lists a body's vertices,
+triangles or weights.
+
 ## The shape you wear
 
 For measuring a garment on several bodies. Everything goes the way the appearance editor does it (its sliders,

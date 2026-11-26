@@ -1965,7 +1965,11 @@ struct FitTriangle
 {
     LLVector3 a, b, c, n;
     S32 owner;
+    S32 v[3] = { -1, -1, -1 };  // its corners in the call's table of the body's weights; -1: none (classic)
 };
+
+// One body vertex's weights: (joint, weight) pairs, the joint an index into the call's own joint names.
+typedef std::vector<std::pair<S32, F32>> FitWeights;
 
 struct FitPoint
 {
@@ -1975,7 +1979,11 @@ struct FitPoint
 };
 
 // The points of a rigged volume as the avatar now holds them, as LLRiggedVolume::update makes them.
-bool fitPosed(LLVOVolume* vol, LLVOAvatar* avatar, std::vector<FitPoint>& points, std::vector<S32>* triangles)
+// "weights": each point's own weights as well, decoded as LLSkinningUtil::getPerVertexSkinMatrix
+// decodes them (joint = whole part, weight = the rest, normalised), joints as indices into the
+// volume's skin->mJointNames.
+bool fitPosed(LLVOVolume* vol, LLVOAvatar* avatar, std::vector<FitPoint>& points, std::vector<S32>* triangles,
+              std::vector<FitWeights>* weights = nullptr)
 {
     const LLMeshSkinInfo* skin = vol ? vol->getSkinInfo() : nullptr;
     LLVolume* volume = vol ? vol->getVolume() : nullptr;
@@ -2026,6 +2034,27 @@ bool fitPosed(LLVOVolume* vol, LLVOAvatar* avatar, std::vector<FitPoint>& points
             point.inv[3] = (f * g - d * k) * s; point.inv[4] = (a * k - c * g) * s; point.inv[5] = (c * d - a * f) * s;
             point.inv[6] = (d * h - e * g) * s; point.inv[7] = (b * g - a * h) * s; point.inv[8] = (a * e - b * d) * s;
             points.push_back(point);
+            if (weights)
+            {
+                const S32 last = (S32)llmin((U32)skin->mJointNames.size(), llmin(count, max_joints)) - 1;
+                const F32* w = face.mWeights[j].getF32ptr();
+                FitWeights own;
+                F32 scale = 0.f;
+                for (S32 k = 0; k < 4; ++k)
+                {
+                    const F32 part = w[k] - floorf(w[k]);
+                    if (part <= 0.f || last < 0) continue;
+                    const S32 joint = llclamp((S32)floorf(w[k]), 0, last);
+                    bool merged = false;
+                    for (auto& jw : own)
+                        if (jw.first == joint) { jw.second += part; merged = true; }
+                    if (!merged) own.emplace_back(joint, part);
+                    scale += part;
+                }
+                if (scale > 0.f)
+                    for (auto& jw : own) jw.second /= scale;
+                weights->push_back(std::move(own));
+            }
         }
         if (triangles && face.mIndices)
         {
@@ -2141,7 +2170,7 @@ struct FitGrid
 
 // The skin nearest a point: how far (below zero inside it), which way is out, and whose it is.
 bool fitNearest(const LLVector3& p, const FitGrid& grid, const std::vector<FitTriangle>& triangles, F32 reach, F32& distance,
-                LLVector3& out, S32& owner)
+                LLVector3& out, S32& owner, S32* which = nullptr, LLVector3* where = nullptr)
 {
     F32 best = reach * reach;
     bool found = false;
@@ -2168,6 +2197,8 @@ bool fitNearest(const LLVector3& p, const FitGrid& grid, const std::vector<FitTr
                         distance = inside ? -d : d;
                         out = (d > 1e-5f && !inside) ? away * (1.f / d) : t.n;
                         owner = t.owner;
+                        if (which) *which = index;
+                        if (where) *where = q;
                     }
                 }
             }
@@ -2176,6 +2207,8 @@ bool fitNearest(const LLVector3& p, const FitGrid& grid, const std::vector<FitTr
 
 // fit prim=ID [clear=0.006] [reach=0.06] [skip=[ids]] [only=[ids]] [rounds=6] [soft=0.012] [dry=true]
 //     [want=FILE] [joints=[names]]   (joints: also "posed_on", each point posed as if wholly on that joint)
+//     [weights=true]   (also "skin", "skin_joints", "skin_d", "skin_body": the body's weights under each
+//                       garment point, mixed from its nearest skin triangle; only at the garment's points)
 // "want": a file holding one number for each of the garment's points, in the order of "at" -- how far
 // off the skin that point is to lie (as it did on the body the garment was made on); below zero, the
 // point is only kept clear. With it cloth standing off this body is drawn in as well as cloth in the
@@ -2239,6 +2272,12 @@ void doFit(const Asker& asker, const LLSD& request)
         fail(asker, "the garment's points could not be read");
         return;
     }
+    // weights=true: the body's own weights under each of the garment's points. The body's weights are
+    // read here and used only to say them at the garment's points; never one of the body's own.
+    const bool want_weights = request["weights"].asBoolean();
+    std::vector<FitWeights> body_weights;
+    std::vector<std::string> joint_names;
+    std::map<std::string, S32> joint_index;
 
     // The body: every rigged mesh worn that is not itself being tried from a file.
     std::vector<FitTriangle> triangles;
@@ -2263,8 +2302,32 @@ void doFit(const Asker& asker, const LLSD& request)
                 if (skip.count(vol->getID()) || (!only.empty() && !only.count(vol->getID()))) continue;
                 std::vector<FitPoint> points;
                 std::vector<S32> index;
-                if (!fitPosed(vol, gAgentAvatarp, points, &index)) continue;
+                std::vector<FitWeights> own_weights;
+                if (!fitPosed(vol, gAgentAvatarp, points, &index, want_weights ? &own_weights : nullptr)) continue;
                 const S32 owner = (S32)bodies.size();
+                const S32 base = (S32)body_weights.size();
+                if (want_weights)
+                {
+                    // This body's joints, by name, into the call's one list.
+                    const LLMeshSkinInfo* skin = vol->getSkinInfo();
+                    std::vector<S32> to_call(skin->mJointNames.size());
+                    for (size_t k = 0; k < skin->mJointNames.size(); ++k)
+                    {
+                        const std::string& name = skin->mJointNames[k];
+                        auto found = joint_index.find(name);
+                        if (found == joint_index.end())
+                        {
+                            found = joint_index.emplace(name, (S32)joint_names.size()).first;
+                            joint_names.push_back(name);
+                        }
+                        to_call[k] = found->second;
+                    }
+                    for (FitWeights& w : own_weights)
+                    {
+                        for (auto& jw : w) jw.first = to_call[jw.first];
+                        body_weights.push_back(std::move(w));
+                    }
+                }
                 for (size_t i = 0; i + 2 < index.size(); i += 3)
                 {
                     FitTriangle t;
@@ -2272,6 +2335,8 @@ void doFit(const Asker& asker, const LLSD& request)
                     t.n = (t.b - t.a) % (t.c - t.a);
                     if (t.n.normalize() < 1e-9f) continue;
                     t.owner = owner;
+                    if (want_weights)
+                        for (S32 k = 0; k < 3; ++k) t.v[k] = base + index[i + k];
                     triangles.push_back(t);
                 }
                 LLSD body;
@@ -2331,12 +2396,16 @@ void doFit(const Asker& asker, const LLSD& request)
         bool dry;
         LLSD reply;
         std::vector<std::pair<std::string, std::vector<F32>>> on_joint;   // joints=[...]: posed as if wholly on each
+        bool weights = false;
+        std::vector<FitWeights> body_weights;   // weights=true: the body's, for mixing at the garment's points
+        std::vector<std::string> joint_names;
         std::atomic<bool> done{ false };
     };
     auto job = std::make_shared<FitJob>();
     job->cloth = std::move(cloth); job->triangles = std::move(triangles); job->want = std::move(want);
     job->nearest_count = std::move(nearest_count); job->bodies = llsd_clone(bodies);   // its own: LLSD counts its sharers without locks
     job->clear = clear; job->reach = reach; job->soft = soft; job->rounds = rounds; job->dry = request["dry"].asBoolean();
+    job->weights = want_weights; job->body_weights = std::move(body_weights); job->joint_names = std::move(joint_names);
     for (LLSD::array_const_iterator it = request["joints"].beginArray(); it != request["joints"].endArray(); ++it)
         job->on_joint.emplace_back(it->asString(), fitPosedOnJoint(garment, gAgentAvatarp, it->asString()));
     std::thread([job]()
@@ -2388,6 +2457,87 @@ void doFit(const Asker& asker, const LLSD& request)
     reply["bodies"] = bodies;
     reply["clear"] = clear;
     reply["reach"] = reach;
+    if (job->weights)
+    {
+        // At each garment point (where it is now, before any push): the nearest skin, and the
+        // weights of that triangle's corners mixed by where on it that skin point is.
+        const std::vector<FitWeights>& bw = job->body_weights;
+        LLSD skin = LLSD::emptyArray(), skin_d = LLSD::emptyArray(), skin_body = LLSD::emptyArray();
+        std::vector<F32> mix(job->joint_names.size());
+        std::vector<bool> used(job->joint_names.size());
+        for (size_t i = 0; i < cloth.size(); ++i)
+        {
+            F32 d = 0.f; LLVector3 out, q; S32 owner = -1, which = -1;
+            if (!fitNearest(cloth[i].posed, grid, triangles, reach, d, out, owner, &which, &q))
+            {
+                skin.append(LLSD::emptyArray()); skin_d.append(LLSD()); skin_body.append(-1);
+                continue;
+            }
+            skin_d.append(ll_round(d * 100000.f) / 100000.0);
+            const FitTriangle& t = triangles[which];
+            if (t.v[0] < 0)
+            {
+                skin.append(LLSD::emptyArray()); skin_body.append(-1);
+                continue;
+            }
+            // Barycentric (q lies on the triangle, edges included).
+            const LLVector3 e0 = t.b - t.a, e1 = t.c - t.a, e2 = q - t.a;
+            const F32 d00 = e0 * e0, d01 = e0 * e1, d11 = e1 * e1, d20 = e2 * e0, d21 = e2 * e1;
+            const F32 den = d00 * d11 - d01 * d01;
+            F32 bv = 0.f, bc = 0.f;
+            if (fabsf(den) > 1e-20f)
+            {
+                bv = (d11 * d20 - d01 * d21) / den;
+                bc = (d00 * d21 - d01 * d20) / den;
+            }
+            bv = llclamp(bv, 0.f, 1.f); bc = llclamp(bc, 0.f, 1.f);
+            const F32 ba = llmax(0.f, 1.f - bv - bc);
+            const F32 bary[3] = { ba, bv, bc };
+            std::vector<S32> touched;
+            for (S32 k = 0; k < 3; ++k)
+            {
+                if (bary[k] <= 0.f || t.v[k] >= (S32)bw.size()) continue;
+                for (const auto& jw : bw[t.v[k]])
+                {
+                    if (!used[jw.first]) { used[jw.first] = true; touched.push_back(jw.first); }
+                    mix[jw.first] += bary[k] * jw.second;
+                }
+            }
+            std::vector<std::pair<F32, S32>> sorted;
+            for (S32 j : touched)
+            {
+                if (mix[j] > 0.f) sorted.emplace_back(mix[j], j);
+                mix[j] = 0.f; used[j] = false;
+            }
+            std::sort(sorted.begin(), sorted.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+            if (sorted.size() > 8) sorted.resize(8);
+            F32 total = 0.f;
+            for (const auto& wj : sorted) total += wj.first;
+            LLSD entry = LLSD::emptyArray();
+            for (const auto& wj : sorted)
+            {
+                LLSD pair = LLSD::emptyArray();
+                pair.append(wj.second);
+                pair.append(ll_round(wj.first / total * 1000000.f) / 1000000.0);
+                entry.append(pair);
+            }
+            skin.append(entry);
+            skin_body.append(owner);
+        }
+        LLSD names = LLSD::emptyArray();
+        for (const std::string& name : job->joint_names) names.append(name);
+        reply["skin_joints"] = names;
+        reply["skin"] = skin;
+        reply["skin_d"] = skin_d;
+        reply["skin_body"] = skin_body;
+        if (job->dry)
+        {
+            LLSD at = LLSD::emptyArray();
+            for (size_t i = 0; i < cloth.size(); ++i)
+                for (S32 k = 0; k < 3; ++k) at.append(cloth[i].bind.mV[k]);
+            reply["at"] = at;
+        }
+    }
     if (!job->dry)
     {
         // The cloth's own points, for spreading a push to the cloth around it (both its sides, and
