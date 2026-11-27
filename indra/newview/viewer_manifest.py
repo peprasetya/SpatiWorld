@@ -2206,6 +2206,14 @@ class LinuxManifest(ViewerManifest):
             self.path( "chrome-sandbox" )
             self.path( "dullahan_host" )
 
+        # <SpatiWorld> The package's dullahan_host comes without its execute bit, and CEF starts
+        # every one of its processes with it: "GPU process launch failed: error_code=1002", then
+        # "GPU process isn't usable. Goodbye." and no web page in the viewer at all.
+        host = os.path.join(self.get_dst_prefix(), "bin", "dullahan_host")
+        if os.path.exists(host):
+            os.chmod(host, 0o755)
+        # </SpatiWorld>
+
         with self.prefix(src=os.path.join(pkgdir, 'lib', 'release'), dst="bin"):
             self.path( "v8_context_snapshot.bin" )
             self.path( "vk_swiftshader_icd.json")
