@@ -273,7 +273,7 @@
   <color name="ObjectChatColor" reference="EmphasisColor" />
   <color name="lineeditor_highlight" reference="White" />
   <color name="lineeditor_preedit_bg" reference="Black" />
-  <color name="simpleeditor_bg_selected" reference="White" />
+  <color name="simpleeditor_bg_selected" value="0.120 0.420 0.660 1.000" />
   <color name="ScriptEditorTextRColor" reference="White" />
   <color name="ScriptEditorTextBgRColor" reference="TextBgWriteableColor" />
   <color name="CurrencyColor" reference="LabelTextColor" />
