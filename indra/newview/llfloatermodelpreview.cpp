@@ -2270,6 +2270,13 @@ void LLFloaterModelPreview::setPermissonsErrorStatus(S32 status, const std::stri
     LLNotificationsUtil::add("MeshUploadPermError");
 }
 
+// <SpatiWorld>
+bool LLFloaterModelPreview::modelHasNoErrors() const
+{
+    return mModelPreview && mModelPreview->mModelNoErrors;
+}
+// </SpatiWorld>
+
 bool LLFloaterModelPreview::isModelLoading()
 {
     if(mModelPreview)

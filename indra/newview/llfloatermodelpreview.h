@@ -135,6 +135,13 @@ public:
 
     bool isModelUploadAllowed();
 
+    // <SpatiWorld> For the coding tool's bridge (SpatiWorldBridge "upload"): the fee the region last
+    // gave for the window as it stands (empty once anything changes), and whether the model checks
+    // found no error.
+    const LLSD& getModelPhysicsFee() const { return mModelPhysicsFee; }
+    bool modelHasNoErrors() const;
+    // </SpatiWorld>
+
 protected:
     friend class LLModelPreview;
     friend class LLMeshFilePicker;

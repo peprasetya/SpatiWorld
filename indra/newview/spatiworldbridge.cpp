@@ -41,6 +41,10 @@
 #include "llviewerwearable.h"
 #include "llwearabletype.h"
 #include "llagentui.h"
+#include "lltexteditor.h"
+#include "llcombobox.h"
+#include "llcheckboxctrl.h"
+#include "llbutton.h"
 #include "llviewercamera.h"
 #include "llagentcamera.h"
 #include "llchat.h"
@@ -3108,10 +3112,200 @@ void doHudFaces(const Asker& asker, const LLSD&)
     answer(asker, reply);
 }
 
-// The viewer's own upload window, opened on a file, for you to look over, see the price and
-// press Upload yourself. Nothing is uploaded and nothing is paid from here.
+// The viewer's own upload window, opened on a file. For a model it can be filled as the owner
+// would fill it -- the lower LODs each from its file, skin weights on, a cheap physics shape -- and
+// the fee calculated; the price is told and nothing is paid. Upload is pressed only by a call of its
+// own (press=true), sent once the owner has agreed that price, and only if the window still shows
+// that same fee.
+
+LLFloaterModelPreview* modelWindow()
+{
+    return LLFloaterReg::findTypedInstance<LLFloaterModelPreview>("upload_model");
+}
+
+// What the window's log says, as lines, and those that are errors or warnings.
+void modelLog(LLFloaterModelPreview* window, LLSD& reply)
+{
+    LLSD lines = LLSD::emptyArray(), errors = LLSD::emptyArray();
+    if (LLTextEditor* log = window->findChild<LLTextEditor>("log_text"))
+    {
+        std::istringstream in(log->getText());
+        std::string line;
+        while (std::getline(in, line))
+        {
+            LLStringUtil::trim(line);
+            if (line.empty()) continue;
+            lines.append(line);
+            std::string lower = line;
+            LLStringUtil::toLower(lower);
+            if (lower.find("error") != std::string::npos || lower.find("warn") != std::string::npos
+                || lower.find("fail") != std::string::npos || lower.find("invalid") != std::string::npos
+                || lower.find("exceed") != std::string::npos)
+            {
+                errors.append(line);
+            }
+        }
+    }
+    reply["log"] = lines;
+    reply["errors"] = errors;
+    reply["no_model_errors"] = window->modelHasNoErrors();
+}
+
+void feeInto(LLFloaterModelPreview* window, LLSD& reply)
+{
+    const LLSD& fee = window->getModelPhysicsFee();
+    if (fee.isMap() && fee.has("upload_price"))
+    {
+        reply["fee"] = fee["upload_price"].asInteger();
+        reply["land_impact"] = ll_round(fee["resource_cost"].asReal() * 1000.0) / 1000.0;
+        reply["streaming_cost"] = ll_round(fee["model_streaming_cost"].asReal() * 1000.0) / 1000.0;
+        reply["physics_cost"] = ll_round(fee["physics_cost"].asReal() * 1000.0) / 1000.0;
+        reply["server_cost"] = ll_round(fee["simulation_cost"].asReal() * 1000.0) / 1000.0;
+    }
+    reply["upload_allowed"] = window->isModelUploadAllowed();
+}
+
+// Each step waits for the one before: the window loads one file at a time.
+void modelSteps(const Asker& asker, std::shared_ptr<std::vector<std::function<void(std::function<void(const std::string&)>)>>> steps,
+                size_t at, LLSD reply)
+{
+    if (at >= steps->size())
+    {
+        LLFloaterModelPreview* window = modelWindow();
+        if (!window)
+        {
+            fail(asker, "the upload window was closed");
+            return;
+        }
+        feeInto(window, reply);
+        modelLog(window, reply);
+        answer(asker, reply);
+        return;
+    }
+    (*steps)[at](
+        [asker, steps, at, reply](const std::string& error)
+        {
+            if (!error.empty())
+            {
+                LLSD out = reply;
+                out["ok"] = false;
+                out["error"] = error;
+                if (LLFloaterModelPreview* window = modelWindow())
+                {
+                    feeInto(window, out);
+                    modelLog(window, out);
+                }
+                answer(asker, out);
+                return;
+            }
+            modelSteps(asker, steps, at + 1, reply);
+        });
+}
+
+// Loading a file into the window, and waiting until it is in.
+void modelLoad(S32 lod, const std::string& file, std::function<void(const std::string&)> next)
+{
+    LLFloaterModelPreview* window = modelWindow();
+    if (!window)
+    {
+        next("the upload window was closed");
+        return;
+    }
+    if (window->isModelLoading())
+    {
+        next("the upload window is still loading");
+        return;
+    }
+    window->loadModel(lod, file);
+    const F64 started = now();
+    waitFor(180.f,
+            [started]()
+            {
+                LLFloaterModelPreview* w = modelWindow();
+                return !w || (now() - started > 0.5 && !w->isModelLoading());
+            },
+            [next, file](bool late)
+            {
+                if (late) next("loading " + file + " took more than 3 minutes");
+                else if (!modelWindow()) next("the upload window was closed");
+                else
+                {
+                    // Let the window settle what the load changed (its LOD and option controls).
+                    waitFor(0.5f, []() { return false; }, [next](bool) { next(""); });
+                }
+            });
+}
+
+void doUploadPress(const Asker& asker, const LLSD& request)
+{
+    LLFloaterModelPreview* window = modelWindow();
+    if (!window || !window->getVisible())
+    {
+        fail(asker, "no model upload window is open");
+        return;
+    }
+    const LLSD& fee = window->getModelPhysicsFee();
+    if (!fee.isMap() || !fee.has("upload_price") || !fee.has("url") || fee["url"].asString().empty())
+    {
+        fail(asker, "no fee has been calculated for the window as it stands: calculate=true first");
+        return;
+    }
+    if (!request.has("fee") || request["fee"].asInteger() != fee["upload_price"].asInteger())
+    {
+        fail(asker, llformat("press needs fee=%d, the price the owner agreed to, and the window's own fee is that",
+                             fee["upload_price"].asInteger()));
+        return;
+    }
+    LLButton* upload = window->findChild<LLButton>("ok_btn");
+    if (!upload || !upload->getVisible() || !upload->getEnabled() || !window->isModelUploadAllowed())
+    {
+        LLSD out;
+        out["ok"] = false;
+        out["error"] = "the window does not allow Upload now";
+        feeInto(window, out);
+        modelLog(window, out);
+        answer(asker, out);
+        return;
+    }
+    LL_INFOS("SpatiWorldBridge") << "pressing Upload, fee L$" << fee["upload_price"].asInteger() << LL_ENDL;
+    upload->onCommit();
+    const LLSD paid = fee["upload_price"];
+    // Uploaded, the window closes itself; failed, Upload is offered again.
+    const F64 started = now();
+    waitFor(300.f,
+            [started]()
+            {
+                LLFloaterModelPreview* w = modelWindow();
+                if (!w || !w->getVisible()) return true;
+                LLButton* b = w->findChild<LLButton>("ok_btn");
+                return now() - started > 2.0 && b && b->getVisible() && b->getEnabled();
+            },
+            [asker, paid](bool late)
+            {
+                LLFloaterModelPreview* w = modelWindow();
+                LLSD out;
+                if (!w || !w->getVisible())
+                {
+                    out["uploaded"] = true;
+                    out["fee"] = paid;
+                    out["note"] = "the new item is in the inventory's Objects folder (or the folder the window was given)";
+                    answer(asker, out);
+                    return;
+                }
+                out["ok"] = false;
+                out["error"] = late ? "the upload did not finish in 5 minutes" : "the upload failed";
+                modelLog(w, out);
+                answer(asker, out);
+            });
+}
+
 void doUpload(const Asker& asker, const LLSD& request)
 {
+    if (request["press"].asBoolean())
+    {
+        doUploadPress(asker, request);
+        return;
+    }
     const std::string file = request["file"].asString();
     if (!LLFile::isfile(file))
     {
@@ -3131,8 +3325,161 @@ void doUpload(const Asker& asker, const LLSD& request)
             fail(asker, "the model upload window is busy");
             return;
         }
-        window->loadModel(LLModel::LOD_HIGH, file);
         reply["window"] = "upload_model";
+        const bool fill = request.has("lods") || request["skin"].asBoolean() || request.has("physics")
+                          || request["calculate"].asBoolean();
+        if (!fill)
+        {
+            window->loadModel(LLModel::LOD_HIGH, file);
+            reply["waits_for"] = "the owner, who presses Upload in the viewer";
+            answer(asker, reply);
+            return;
+        }
+        // Medium, Low, Lowest, in that order, as the LOD tabs' "Load from file".
+        std::vector<std::string> lods;
+        for (LLSD::array_const_iterator it = request["lods"].beginArray(); it != request["lods"].endArray(); ++it)
+        {
+            lods.push_back(it->asString());
+        }
+        if (lods.size() > 3)
+        {
+            fail(asker, "lods is up to three files: Medium, Low, Lowest");
+            return;
+        }
+        for (const std::string& lod_file : lods)
+        {
+            if (!LLFile::isfile(lod_file))
+            {
+                fail(asker, "no file " + lod_file);
+                return;
+            }
+        }
+        // The physics shape, as the Physics tab's first choice offers it.
+        static const std::map<std::string, S32> physics_choices = {
+            { "high", 1 }, { "medium", 2 }, { "low", 3 }, { "lowest", 4 }, { "cube", 5 }, { "hexagon", 6 }, { "box", 8 },
+        };
+        S32 physics = -1;
+        if (request.has("physics"))
+        {
+            auto found = physics_choices.find(request["physics"].asString());
+            if (found == physics_choices.end())
+            {
+                fail(asker, "physics is one of high, medium, low, lowest, cube, hexagon, box");
+                return;
+            }
+            physics = found->second;
+        }
+        const bool skin = request["skin"].asBoolean();
+        const bool calculate = request["calculate"].asBoolean();
+        typedef std::function<void(const std::string&)> Next;
+        auto steps = std::make_shared<std::vector<std::function<void(Next)>>>();
+        steps->push_back([file](Next next) { modelLoad(LLModel::LOD_HIGH, file, next); });
+        static const S32 lod_of[3] = { LLModel::LOD_MEDIUM, LLModel::LOD_LOW, LLModel::LOD_IMPOSTOR };
+        for (size_t i = 0; i < lods.size(); ++i)
+        {
+            const std::string lod_file = lods[i];
+            const S32 lod = lod_of[i];
+            steps->push_back([lod, lod_file](Next next) { modelLoad(lod, lod_file, next); });
+        }
+        if (skin)
+        {
+            steps->push_back(
+                [](Next next)
+                {
+                    LLFloaterModelPreview* window = modelWindow();
+                    LLCheckBoxCtrl* box = window ? window->findChild<LLCheckBoxCtrl>("upload_skin") : nullptr;
+                    if (!box)
+                    {
+                        next("the window has no skin weights option");
+                        return;
+                    }
+                    if (!box->getEnabled())
+                    {
+                        next("skin weights cannot be included: the model has no skin");
+                        return;
+                    }
+                    if (!box->get())
+                    {
+                        box->set(true);
+                        box->onCommit();
+                    }
+                    next("");
+                });
+        }
+        if (physics >= 0)
+        {
+            steps->push_back(
+                [physics](Next next)
+                {
+                    LLFloaterModelPreview* window = modelWindow();
+                    LLComboBox* combo = window ? window->findChild<LLComboBox>("physics_lod_combo") : nullptr;
+                    if (!combo || physics >= combo->getItemCount())
+                    {
+                        next("the window has no such physics choice");
+                        return;
+                    }
+                    combo->setCurrentByIndex(physics);
+                    combo->onCommit();
+                    // "box" loads a file of its own, the others are at once.
+                    const F64 started = now();
+                    waitFor(60.f,
+                            [started]()
+                            {
+                                LLFloaterModelPreview* w = modelWindow();
+                                return !w || (now() - started > 0.5 && !w->isModelLoading());
+                            },
+                            [next](bool late) { next(late ? "the physics shape did not load in a minute" : ""); });
+                });
+        }
+        if (calculate)
+        {
+            steps->push_back(
+                [](Next next)
+                {
+                    LLFloaterModelPreview* window = modelWindow();
+                    LLButton* button = window ? window->findChild<LLButton>("calculate_btn") : nullptr;
+                    if (!button || !button->getVisible() || !button->getEnabled())
+                    {
+                        next("the window does not offer Calculate weights & fee now (see errors)");
+                        return;
+                    }
+                    button->onCommit();
+                    const F64 started = now();
+                    waitFor(120.f,
+                            [started]()
+                            {
+                                LLFloaterModelPreview* w = modelWindow();
+                                if (!w) return true;
+                                const LLSD& fee = w->getModelPhysicsFee();
+                                if (fee.isMap() && fee.has("upload_price")) return true;
+                                // Refused: the button is offered again.
+                                LLButton* b = w->findChild<LLButton>("calculate_btn");
+                                return now() - started > 2.0 && b && b->getVisible();
+                            },
+                            [next](bool late)
+                            {
+                                LLFloaterModelPreview* w = modelWindow();
+                                if (!w) next("the upload window was closed");
+                                else if (late) next("no fee came in two minutes");
+                                else if (!w->getModelPhysicsFee().has("upload_price")) next("the region gave no fee (see errors)");
+                                else
+                                {
+                                    // The window takes the fee's upload address a frame later.
+                                    waitFor(5.f,
+                                            []()
+                                            {
+                                                LLFloaterModelPreview* m = modelWindow();
+                                                return !m || m->isModelUploadAllowed();
+                                            },
+                                            [next](bool) { next(""); });
+                                }
+                            });
+                });
+        }
+        reply["waits_for"] = calculate ? "the owner's yes to the fee, then upload press=true fee=N"
+                                       : "the owner, who presses Upload in the viewer";
+        modelSteps(asker, steps, 0, reply);
+        return;
     }
     else if (ext == "anim" || ext == "bvh")
     {

@@ -18,6 +18,24 @@ What the garment tools use most: `fit` (a worn rigged mesh measured against the 
 posed as if wholly on each joint), `probe` (where something worn hangs to, in a garment's file space),
 `local_mesh`, `local_texture`, `local_anim`, `snapshot`, `upload` (opens the window; the owner presses Upload).
 
+## Uploading a model
+
+`upload file=HIGH.glb` (or .dae) opens the viewer's model upload window on the file, as before. With any of these
+the window is also filled, one step after another, as the owner would fill it:
+- `lods=["X_LOD2.glb","X_LOD1.glb","X_LOD0.glb"]` -- Medium, Low and Lowest, each loaded from its file as a LOD
+  tab's "Load from file" does, once the high LOD is in (up to three, in that order);
+- `skin=true` -- "Include skin weights" (fails if the model has none); joint positions stay off;
+- `physics=lowest|low|medium|high|cube|hexagon|box` -- the Physics tab's shape (a worn piece needs only a cheap one);
+- `calculate=true` -- presses "Calculate weights & fee" and waits for the region's answer.
+
+The reply has `fee` (L$), `land_impact`, `streaming_cost`, `physics_cost`, `server_cost`, `upload_allowed`,
+`no_model_errors`, `errors` (the log's error and warning lines) and `log` (the window's whole log). Nothing is paid.
+
+`upload press=true fee=N` -- a call of its own, later, sent only once the owner has said yes to that price: presses
+Upload on the window as it stands. It fails unless a fee has been calculated for the window as it stands (any change
+clears it) and N is that fee, and unless the window itself allows Upload. Answered when the window closes on
+success (`uploaded`), or with the log when it fails. Never sent in a test: it costs L$.
+
 ## The skin's weights under a garment
 
 `fit prim=ID weights=true [dry=true] [reach=0.06] [skip=[ids]] [only=[ids]] [classic=true]` -- besides what
