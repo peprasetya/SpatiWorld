@@ -24,6 +24,9 @@
 // answer a line, matched by "id". It only ever touches objects you own, and it never speaks on
 // channel 0.
 //
+// With SpatiWorldBridgeTcpPort set it answers the same requests over TCP too, on this machine's
+// loopback and Tailscale addresses only, as lines or as HTTP POST (tools/claude-bridge/README.md).
+//
 // It also moves the sliders of the shape you wear (shape, shape_set, shape_save...) and keeps your
 // inventory (inv_list, inv_find, inv_mkdir, inv_copy, inv_move, inv_rename, inv_wear, inv_takeoff):
 // a listing or a search is of a folder it is told, never of everything, and no name of anyone's

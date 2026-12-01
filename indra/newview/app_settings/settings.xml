@@ -6624,6 +6624,17 @@
       <key>Value</key>
       <integer>0</integer>
     </map>
+    <key>SpatiWorldBridgeTcpPort</key>
+    <map>
+      <key>Comment</key>
+      <string>With SpatiWorldBridge on: also answer the coding tool over the network on this TCP port, on this computer's own address and its Tailscale address only (JSON lines, or HTTP POST with Content-Type: application/json). 0: not over the network. There is no password: anything on your Tailscale network can then work on your objects.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>S32</string>
+      <key>Value</key>
+      <integer>0</integer>
+    </map>
     <key>SpatiWorldCanvasWidth</key>
     <map>
       <key>Comment</key>

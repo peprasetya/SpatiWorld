@@ -18,6 +18,30 @@ What the garment tools use most: `fit` (a worn rigged mesh measured against the 
 posed as if wholly on each joint), `probe` (where something worn hangs to, in a garment's file space),
 `local_mesh`, `local_texture`, `local_anim`, `snapshot`, `upload` (opens the window; the owner presses Upload).
 
+## From another machine
+
+The bridge is a Unix socket only the user who runs the viewer can open
+(`$XDG_RUNTIME_DIR/spatiworld/bridge.sock`). With the debug setting `SpatiWorldBridgeTcpPort` set (0, the default,
+is off) the viewer also answers on that TCP port, on its loopback address and its
+Tailscale address only (`viewer.example.ts.net` and port 4000 in the examples below), and only to callers
+from those two networks. There is no password: the tailnet is the lock. The bridge answers once someone is
+logged in; before that the port is shut.
+
+- **HTTP**: one request per connection, the answer is the response body.
+  `curl -s -H 'Content-Type: application/json' -d '{"id":1,"cmd":"upload","file":"/path/X.glb","calculate":true}' http://viewer.example.ts.net:4000/`
+  The type must be `application/json` and there must be no `Origin` header (a web page cannot speak here);
+  anything but POST is refused. Some commands take minutes (`fit`, `upload calculate=true`): give curl `-m 300`.
+- **Lines**: connect to the port and speak as on the socket, one JSON object a line, answers matched by `"id"`,
+  as many requests as you like on one connection.
+  `printf '%s\n' '{"id":1,"cmd":"shape"}' | nc -q 300 viewer.example.ts.net 4000`
+
+A request is `{"id": N, "cmd": "NAME", ...the command's own keys}`; what `swbridge CMD key=value` sends is the
+same object. **Every file a command names is opened by the viewer, so it is a path on the viewer's machine**,
+not on the caller's: copy the file there first (`scp`), or use a folder both see.
+
+The same care holds from any machine: an account may be private, so no `snapshot`, `dump_ui` or anything that
+tells names unless its user says so, and `upload press=true` spends L$ -- only on the user's word.
+
 ## Uploading a model
 
 `upload file=HIGH.glb` (or .dae) opens the viewer's model upload window on the file, as before. With any of these

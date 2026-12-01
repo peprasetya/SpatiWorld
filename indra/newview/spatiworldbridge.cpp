@@ -110,6 +110,10 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 #define SPATIWORLD_BRIDGE_SOCKET 1
 #endif
@@ -137,7 +141,18 @@ struct Client
     int fd = -1;
     std::string in;
     std::string out;
+    // Came over HTTP (the network door only): its one answer goes back as a response, and the
+    // connection is closed once that is sent.
+    bool http = false;
+    bool leaving = false;
 };
+
+// An answer as an HTTP response; the connection closes after it.
+std::string httpResponse(const char* status, const std::string& body)
+{
+    return std::string("HTTP/1.1 ") + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+        + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+}
 
 std::map<U32, Client> sClients;
 U32 sNextClient = 1;
@@ -162,8 +177,19 @@ void answer(const Asker& asker, LLSD reply)
     {
         reply["ok"] = true;
     }
-    it->second.out += boost::json::serialize(LlsdToJson(reply));
-    it->second.out += '\n';
+    std::string line = boost::json::serialize(LlsdToJson(reply));
+    line += '\n';
+    if (it->second.http)
+    {
+        if (it->second.leaving)
+        {
+            return; // One request, one answer.
+        }
+        it->second.out += httpResponse("200 OK", line);
+        it->second.leaving = true;
+        return;
+    }
+    it->second.out += line;
 }
 
 void fail(const Asker& asker, const std::string& why)
@@ -5030,8 +5056,213 @@ bool openSocket()
     return true;
 }
 
+//-------------------------------------------------------------------------------------------------
+// The network door: the same requests over TCP, for a coding tool on another
+// machine. Shut unless SpatiWorldBridgeTcpPort is set. It listens on this machine's loopback
+// address and on its Tailscale address (100.64.0.0/10) and no other, and takes nobody who comes
+// from anywhere else. A connection either speaks the socket's own lines, or HTTP: POST with
+// Content-Type: application/json, the request as the body, the answer as the response.
+//
+// A web page in a browser on the tailnet must not be able to speak here: a request that carries an
+// Origin, or whose type is not application/json (what a page may send without asking first), is
+// refused, and nothing here answers a browser's asking.
+
+std::vector<int> sNetFds;
+S32 sNetPort = 0;
+std::set<U32> sNetClients;
+
+bool ownAddress(const in_addr& address)
+{
+    const U32 host = ntohl(address.s_addr);
+    return (host >> 24) == 127 || (host & 0xffc00000) == 0x64400000;
+}
+
+void closeNet()
+{
+    for (int fd : sNetFds)
+    {
+        close(fd);
+    }
+    if (!sNetFds.empty())
+    {
+        LL_INFOS("SpatiWorldBridge") << "network door closed" << LL_ENDL;
+    }
+    sNetFds.clear();
+    for (U32 id : sNetClients)
+    {
+        auto it = sClients.find(id);
+        if (it != sClients.end())
+        {
+            close(it->second.fd);
+            sClients.erase(it);
+        }
+    }
+    sNetClients.clear();
+    sNetPort = 0;
+}
+
+void openNet(S32 port)
+{
+    sNetPort = port;
+    std::vector<in_addr> addresses;
+    in_addr loopback{};
+    loopback.s_addr = htonl(INADDR_LOOPBACK);
+    addresses.push_back(loopback);
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) == 0)
+    {
+        for (ifaddrs* each = list; each; each = each->ifa_next)
+        {
+            if (each->ifa_addr && each->ifa_addr->sa_family == AF_INET)
+            {
+                const in_addr address = ((sockaddr_in*)each->ifa_addr)->sin_addr;
+                if ((ntohl(address.s_addr) & 0xffc00000) == 0x64400000)
+                {
+                    addresses.push_back(address);
+                }
+            }
+        }
+        freeifaddrs(list);
+    }
+    for (const in_addr& address : addresses)
+    {
+        char text[INET_ADDRSTRLEN] = "";
+        inet_ntop(AF_INET, &address, text, sizeof(text));
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0)
+        {
+            continue;
+        }
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in where{};
+        where.sin_family = AF_INET;
+        where.sin_port = htons((U16)port);
+        where.sin_addr = address;
+        if (bind(fd, (sockaddr*)&where, sizeof(where)) != 0 || listen(fd, 4) != 0)
+        {
+            LL_WARNS("SpatiWorldBridge") << "cannot listen on " << text << ":" << port << ": " << strerror(errno) << LL_ENDL;
+            close(fd);
+            continue;
+        }
+        nonBlocking(fd);
+        sNetFds.push_back(fd);
+        LL_INFOS("SpatiWorldBridge") << "network door: listening on " << text << ":" << port << LL_ENDL;
+    }
+}
+
+void acceptNet()
+{
+    for (int listening : sNetFds)
+    {
+        for (;;)
+        {
+            sockaddr_in from{};
+            socklen_t size = sizeof(from);
+            int fd = accept(listening, (sockaddr*)&from, &size);
+            if (fd < 0)
+            {
+                break;
+            }
+            if (from.sin_family != AF_INET || !ownAddress(from.sin_addr))
+            {
+                close(fd);
+                continue;
+            }
+            nonBlocking(fd);
+            int one = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+            sNetClients.insert(sNextClient);
+            sClients[sNextClient++].fd = fd;
+        }
+    }
+}
+
+// A header's value, by its lower-case name; empty if it is not there.
+std::string httpHeader(const std::string& head, const std::string& name)
+{
+    size_t at = 0;
+    while (at < head.size())
+    {
+        size_t end = head.find("\r\n", at);
+        if (end == std::string::npos)
+        {
+            end = head.size();
+        }
+        const std::string line = head.substr(at, end - at);
+        const size_t colon = line.find(':');
+        if (colon != std::string::npos)
+        {
+            std::string key = line.substr(0, colon);
+            LLStringUtil::toLower(key);
+            if (key == name)
+            {
+                std::string value = line.substr(colon + 1);
+                LLStringUtil::trim(value);
+                return value.empty() ? std::string(" ") : value;
+            }
+        }
+        at = end + 2;
+    }
+    return std::string();
+}
+
+// What an HTTP connection has sent so far: a whole request is taken out as the one line it
+// carries, and anything this door does not take is answered and the connection let go.
+bool httpRequest(Client& client, std::string& line)
+{
+    if (client.leaving)
+    {
+        client.in.clear();
+        return false;
+    }
+    const size_t head_end = client.in.find("\r\n\r\n");
+    if (head_end == std::string::npos)
+    {
+        return false;
+    }
+    const std::string head = client.in.substr(0, head_end);
+    auto refuse = [&client](const char* status, const char* why)
+    {
+        client.out += httpResponse(status, std::string("{\"ok\":false,\"error\":\"") + why + "\"}\n");
+        client.leaving = true;
+        client.in.clear();
+        return false;
+    };
+    if (head.compare(0, 5, "POST ") != 0)
+    {
+        return refuse("405 Method Not Allowed", "POST a request as JSON; see tools/claude-bridge/README.md");
+    }
+    if (!httpHeader(head, "origin").empty())
+    {
+        return refuse("403 Forbidden", "not from a web page");
+    }
+    std::string type = httpHeader(head, "content-type");
+    LLStringUtil::toLower(type);
+    if (type.compare(0, 16, "application/json") != 0)
+    {
+        return refuse("415 Unsupported Media Type", "Content-Type must be application/json");
+    }
+    const size_t length = (size_t)strtoull(httpHeader(head, "content-length").c_str(), nullptr, 10);
+    if (length == 0 || length > MAX_LINE)
+    {
+        return refuse("400 Bad Request", "a Content-Length and a body are needed");
+    }
+    if (client.in.size() < head_end + 4 + length)
+    {
+        return false;
+    }
+    line = client.in.substr(head_end + 4, length);
+    client.in.clear();
+    return true;
+}
+
 void closeSocket()
 {
+    closeNet();
     for (auto& client : sClients)
     {
         close(client.second.fd);
@@ -5062,6 +5293,7 @@ void pollSocket()
 #endif
         sClients[sNextClient++].fd = fd;
     }
+    acceptNet();
     std::vector<U32> gone;
     std::vector<std::pair<U32, std::string>> lines;
     for (auto& entry : sClients)
@@ -5081,6 +5313,26 @@ void pollSocket()
                 gone.push_back(entry.first);
             }
             break;
+        }
+        if (!client.http && sNetClients.count(entry.first) && client.in.size() >= 5
+            && (client.in.compare(0, 5, "POST ") == 0 || client.in.compare(0, 4, "GET ") == 0
+                || client.in.compare(0, 5, "HEAD ") == 0 || client.in.compare(0, 8, "OPTIONS ") == 0
+                || client.in.compare(0, 4, "PUT ") == 0))
+        {
+            client.http = true;
+        }
+        if (client.http)
+        {
+            std::string line;
+            if (httpRequest(client, line))
+            {
+                lines.emplace_back(entry.first, line);
+            }
+            if (client.in.size() > MAX_LINE)
+            {
+                gone.push_back(entry.first);
+            }
+            continue;
         }
         size_t start = 0, end;
         while ((end = client.in.find('\n', start)) != std::string::npos)
@@ -5123,6 +5375,11 @@ void pollSocket()
             }
             break;
         }
+        if (client.leaving && client.out.empty())
+        {
+            shutdown(client.fd, SHUT_WR);
+            gone.push_back(entry.first);
+        }
     }
     for (U32 id : gone)
     {
@@ -5132,6 +5389,7 @@ void pollSocket()
             close(it->second.fd);
             sClients.erase(it);
         }
+        sNetClients.erase(id);
     }
 }
 
@@ -5152,6 +5410,16 @@ void idle(void*)
     {
         closeSocket();
         sWaits.clear();
+    }
+    static LLCachedControl<S32> net_port(gSavedSettings, "SpatiWorldBridgeTcpPort", 0);
+    const S32 wanted = (sListenFd >= 0 && net_port > 0 && net_port < 65536) ? (S32)net_port : 0;
+    if (wanted != sNetPort)
+    {
+        closeNet();
+        if (wanted)
+        {
+            openNet(wanted);
+        }
     }
     if (sListenFd >= 0)
     {
