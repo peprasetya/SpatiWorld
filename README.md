@@ -1,3 +1,45 @@
+# SpatiWorld
+
+**SpatiWorld is a modified version of the [Firestorm](https://www.firestormviewer.org) viewer** for Second Life
+and OpenSim worlds, made to be worn: with [Spatiand](https://spatiand.com) and a pair of XR glasses the world is
+drawn in stereo around you, following your head, with the viewer's windows and menus as panels in front of you.
+Without Spatiand it runs as an ordinary viewer in a window.
+
+SpatiWorld is not Firestorm and is not made, endorsed or supported by the Firestorm team or by Linden Lab: do
+not ask them for help with it. It is built from Firestorm's release branch `Firestorm_Release_7.2.5.81788`, as
+Firestorm asks of viewers made from its code, and every change is in this repository's history on top of that
+tag. Firestorm in turn is derived from Linden Lab's Second Life viewer. The source is under the GNU Lesser
+General Public License 2.1 ([LICENSE](LICENSE), [doc/LICENSE-source.txt](doc/LICENSE-source.txt)); the artwork
+under [doc/LICENSE-logos.txt](doc/LICENSE-logos.txt). "Second Life" and "Linden Lab" are trademarks of Linden
+Research, Inc.; "Firestorm" belongs to The Phoenix Firestorm Project, Inc. Using SpatiWorld on Second Life is
+subject to Linden Lab's [Policy on Third-Party Viewers](https://secondlife.com/corporate/third-party-viewers).
+
+What is SpatiWorld's own:
+
+- `indra/newview/spatiandstereo.cpp` -- the two eyes, the head, the panels and the pointer in the room;
+- `indra/newview/spatiworldbridge.cpp` and `tools/claude-bridge/` -- a bridge through which a coding tool on your
+  computer works on the scripts and notecards of your own objects, and tries animations, meshes and textures
+  from files. It is off unless you switch it on (Preferences > SpatiWorld); its network door is shut unless you
+  open it, and is set up only in settings ([tools/claude-bridge/README.md](tools/claude-bridge/README.md));
+- the `spatiworld` skin.
+
+## Building SpatiWorld
+
+As Firestorm is built ([Linux](doc/building_linux.md)); the open-source configuration is `ReleaseFS_open`. The
+channel is `SpatiWorld-` and what `--chan` gives:
+
+    autobuild configure -A 64 -c ReleaseFS_open -- --chan Release --package -DOPENSIM:BOOL=ON
+    autobuild build -A 64 -c ReleaseFS_open --no-configure -- --package
+
+`--chan Release` is the published build, `SpatiWorld-Release`. A build of your own takes another name
+(`--chan private-Yourname`); without `--chan` it is `SpatiWorld-private-` and the build computer's name. The
+Linux package is `SpatiWorld-Release-<version>.tar.xz` in the build's `newview` folder; unpacked, `./spatiworld`
+runs it in place and `./install.sh` installs it.
+
+What follows is Firestorm's own README.
+
+---
+
 <img align="left" width="100" height="100" src="doc/firestorm_256.png" alt="Logo of Firestorm viewer"/>
 
 **[Firestorm](https://www.firestormviewer.org) is a free client for 3D virtual worlds such as Second Life and various OpenSim worlds where users can create, connect and chat with others from around the world.**

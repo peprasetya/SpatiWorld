@@ -17,7 +17,13 @@ class FSViewerManifest:
             'app_name_oneword':self.app_name_oneword()
             }
 
-        return "Phoenix-%(app_name)s_%(optimized)s-%(version_dashes)s" % substitution_strings
+        # <SpatiWorld> The package is named for this viewer and its channel, not for Firestorm:
+        # SpatiWorld-Release-7-2-5-12345 (with _AVX2 after the channel for an AVX2 build).
+        #return "Phoenix-%(app_name)s_%(optimized)s-%(version_dashes)s" % substitution_strings
+        substitution_strings['channel'] = ''.join(self.channel().split())
+        substitution_strings['optimized'] = "_AVX2" if self.fs_is_avx2() else ""
+        return "%(channel)s%(optimized)s-%(version_dashes)s" % substitution_strings
+        # </SpatiWorld>
 
     def fs_is_opensim(self):
         return self.args['viewer_flavor'] == 'oss' #Havok would be hvk

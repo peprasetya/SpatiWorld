@@ -1986,6 +1986,10 @@ if (LINUX)
         set(ICON_PATH "${ICON_PATH}-os")
     endif (OPENSIM)
 
+    # <SpatiWorld> The window's icon is SpatiWorld's own on every channel, not Firestorm's.
+    set(ICON_PATH "spatiworld")
+    # </SpatiWorld>
+
     message(STATUS "Copying icons for ${ICON_PATH}")
     execute_process(
       COMMAND ${CMAKE_COMMAND} -E copy_if_different

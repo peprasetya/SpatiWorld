@@ -2182,7 +2182,10 @@ class LinuxManifest(ViewerManifest):
         self.path("res-sdl")
 
         # Get the icons based on the channel type
-        icon_path = self.icon_path()
+        # <SpatiWorld> One icon of its own for every channel, not Firestorm's.
+        #icon_path = self.icon_path()
+        icon_path = "icons/spatiworld"
+        # </SpatiWorld>
         print("DEBUG: icon_path '%s'" % icon_path)
         with self.prefix(src=icon_path) :
             self.path("firestorm_256.png","spatiworld_48.png")
