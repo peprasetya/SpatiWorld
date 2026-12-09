@@ -1,18 +1,50 @@
 #!/usr/bin/env python3
-"""br.py CMD key=json ... : one request to SpatiWorld's bridge, the reply printed."""
+"""swbridge CMD key=json ... : one request to SpatiWorld's bridge, the reply printed.
+
+On the viewer's own computer it speaks to the bridge's socket and needs nothing set up. To reach a
+viewer on another computer through its network door (see README.md, "From another machine"), put
+where it is in $XDG_CONFIG_HOME/spatiworld/bridge.json (~/.config/spatiworld/bridge.json), kept
+readable by you alone since it holds the token:
+
+    { "host": "viewer.example.ts.net", "port": 4000, "token": "the viewer's SpatiWorldBridgeTcpToken" }
+
+SWBRIDGE_CONFIG names another file. Without a "host" in it the socket is used."""
 import json, os, socket, sys
-req = {"id": 1, "cmd": sys.argv[1]}
-for a in sys.argv[2:]:
-    k, v = a.split("=", 1)
-    try: req[k] = json.loads(v)
-    except ValueError: req[k] = v
-s = socket.socket(socket.AF_UNIX)
-s.connect("/run/user/%d/spatiworld/bridge.sock" % os.getuid())
-s.sendall((json.dumps(req) + "\n").encode())
-s.settimeout(180)
-buf = b""
-while b"\n" not in buf:
-    d = s.recv(65536)
-    if not d: break
-    buf += d
-print(buf.decode().strip())
+
+def config():
+    path = os.environ.get("SWBRIDGE_CONFIG") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "spatiworld", "bridge.json")
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    req = {"id": 1, "cmd": sys.argv[1]}
+    for a in sys.argv[2:]:
+        k, v = a.split("=", 1)
+        try: req[k] = json.loads(v)
+        except ValueError: req[k] = v
+    conf = config()
+    if conf.get("host"):
+        s = socket.create_connection((conf["host"], int(conf["port"])), timeout=20)
+        if conf.get("token"):
+            req["token"] = conf["token"]
+    else:
+        s = socket.socket(socket.AF_UNIX)
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+        s.connect(os.path.join(runtime, "spatiworld", "bridge.sock"))
+    s.sendall((json.dumps(req) + "\n").encode())
+    s.settimeout(180)
+    buf = b""
+    while b"\n" not in buf:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+    print(buf.decode().strip())
+
+if __name__ == "__main__":
+    main()

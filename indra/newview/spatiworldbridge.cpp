@@ -97,7 +97,9 @@
 
 #include <cmath>
 
+#include <algorithm>
 #include <deque>
+#include <sstream>
 #include <functional>
 #include <list>
 #include <map>
@@ -145,6 +147,8 @@ struct Client
     // connection is closed once that is sent.
     bool http = false;
     bool leaving = false;
+    // Came through the network door while it asks a token, and has not given it yet.
+    bool locked = false;
 };
 
 // An answer as an HTTP response; the connection closes after it.
@@ -5057,24 +5061,141 @@ bool openSocket()
 }
 
 //-------------------------------------------------------------------------------------------------
-// The network door: the same requests over TCP, for a coding tool on another
-// machine. Shut unless SpatiWorldBridgeTcpPort is set. It listens on this machine's loopback
-// address and on its Tailscale address (100.64.0.0/10) and no other, and takes nobody who comes
-// from anywhere else. A connection either speaks the socket's own lines, or HTTP: POST with
-// Content-Type: application/json, the request as the body, the answer as the response.
+// The network door: the same requests over TCP, for a coding tool on another machine. Shut unless
+// SpatiWorldBridgeTcpPort is set. Where it listens, who may come and the token they must give are
+// settings, not written here:
+//   SpatiWorldBridgeTcpListen   this computer's addresses to listen on ("127.0.0.1" unless set). An
+//                               address, or a range ("100.64.0.0/10"): every address this computer
+//                               has in it.
+//   SpatiWorldBridgeTcpCallers  the addresses or ranges a caller may come from ("127.0.0.0/8").
+//   SpatiWorldBridgeTcpToken    the token every caller must give. One is always needed when the
+//                               door listens on anything but the loopback address: if none is set
+//                               then, one is made at random and kept in the settings.
+// A connection either speaks the socket's own lines, or HTTP: POST with Content-Type:
+// application/json, the request as the body, the answer as the response.
 //
-// A web page in a browser on the tailnet must not be able to speak here: a request that carries an
-// Origin, or whose type is not application/json (what a page may send without asking first), is
-// refused, and nothing here answers a browser's asking.
+// A web page in a browser that can reach the port must not be able to speak here: a request that
+// carries an Origin, or whose type is not application/json (what a page may send without asking
+// first), is refused, and nothing here answers a browser's asking.
 
 std::vector<int> sNetFds;
 S32 sNetPort = 0;
 std::set<U32> sNetClients;
+// What the door was opened with (port, addresses, callers, token), to see a setting change.
+std::string sNetOpenedWith;
+// The token a caller must give; empty: none is asked (loopback only, and none set).
+std::string sNetToken;
 
-bool ownAddress(const in_addr& address)
+// An address or a range of them: "192.0.2.7", "192.0.2.0/24".
+struct NetRange
 {
-    const U32 host = ntohl(address.s_addr);
-    return (host >> 24) == 127 || (host & 0xffc00000) == 0x64400000;
+    U32 base = 0;
+    U32 mask = 0xffffffff;
+    bool holds(const in_addr& address) const { return (ntohl(address.s_addr) & mask) == base; }
+    bool single() const { return mask == 0xffffffff; }
+    bool loopbackOnly() const { return (base >> 24) == 127 && (mask & 0xff000000) == 0xff000000; }
+};
+
+// A setting's list of addresses and ranges, separated by commas or spaces. What cannot be read is
+// said in the log and left out: it never widens the list.
+std::vector<NetRange> netRanges(const std::string& setting, const char* name)
+{
+    std::vector<NetRange> ranges;
+    std::string list = setting;
+    std::replace(list.begin(), list.end(), ',', ' ');
+    std::istringstream words(list);
+    std::string word;
+    while (words >> word)
+    {
+        std::string address = word;
+        long bits = 32;
+        const size_t slash = word.find('/');
+        if (slash != std::string::npos)
+        {
+            address = word.substr(0, slash);
+            char* end = nullptr;
+            bits = strtol(word.c_str() + slash + 1, &end, 10);
+            if (end == word.c_str() + slash + 1 || *end || bits < 0 || bits > 32)
+            {
+                LL_WARNS("SpatiWorldBridge") << name << ": cannot read " << word << LL_ENDL;
+                continue;
+            }
+        }
+        in_addr parsed{};
+        if (inet_pton(AF_INET, address.c_str(), &parsed) != 1)
+        {
+            LL_WARNS("SpatiWorldBridge") << name << ": cannot read " << word << LL_ENDL;
+            continue;
+        }
+        NetRange range;
+        range.mask = bits == 0 ? 0 : (0xffffffffu << (32 - bits));
+        range.base = ntohl(parsed.s_addr) & range.mask;
+        ranges.push_back(range);
+    }
+    return ranges;
+}
+
+std::vector<NetRange> sNetCallers;
+
+bool allowedCaller(const in_addr& address)
+{
+    for (const NetRange& range : sNetCallers)
+    {
+        if (range.holds(address))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether two tokens are the same, in a time that does not tell how much of one was right.
+bool sameToken(const std::string& given, const std::string& wanted)
+{
+    unsigned char differ = given.size() == wanted.size() ? 0 : 1;
+    for (size_t i = 0; i < wanted.size(); ++i)
+    {
+        const unsigned char g = i < given.size() ? (unsigned char)given[i] : 0;
+        differ |= (unsigned char)(g ^ (unsigned char)wanted[i]);
+    }
+    return differ == 0 && !wanted.empty();
+}
+
+// A new token: 32 bytes from the system's random source, as 64 hex digits. Empty if there are none.
+std::string newToken()
+{
+    unsigned char bytes[32];
+    size_t got = 0;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0)
+    {
+        while (got < sizeof(bytes))
+        {
+            ssize_t n = read(fd, bytes + got, sizeof(bytes) - got);
+            if (n <= 0)
+            {
+                if (n < 0 && errno == EINTR)
+                {
+                    continue;
+                }
+                break;
+            }
+            got += (size_t)n;
+        }
+        close(fd);
+    }
+    if (got != sizeof(bytes))
+    {
+        return std::string();
+    }
+    static const char digits[] = "0123456789abcdef";
+    std::string token;
+    for (unsigned char byte : bytes)
+    {
+        token += digits[byte >> 4];
+        token += digits[byte & 15];
+    }
+    return token;
 }
 
 void closeNet()
@@ -5099,35 +5220,66 @@ void closeNet()
     }
     sNetClients.clear();
     sNetPort = 0;
+    sNetToken.clear();
+    sNetCallers.clear();
 }
 
-void openNet(S32 port)
+void openNet(S32 port, const std::string& listen_on, const std::string& callers, const std::string& token)
 {
     sNetPort = port;
+    sNetToken = token;
+    sNetCallers = netRanges(callers, "SpatiWorldBridgeTcpCallers");
+    const std::vector<NetRange> wanted = netRanges(listen_on, "SpatiWorldBridgeTcpListen");
     std::vector<in_addr> addresses;
-    in_addr loopback{};
-    loopback.s_addr = htonl(INADDR_LOOPBACK);
-    addresses.push_back(loopback);
-    ifaddrs* list = nullptr;
-    if (getifaddrs(&list) == 0)
+    auto add = [&addresses](const in_addr& address)
     {
-        for (ifaddrs* each = list; each; each = each->ifa_next)
+        for (const in_addr& have : addresses)
+        {
+            if (have.s_addr == address.s_addr)
+            {
+                return;
+            }
+        }
+        addresses.push_back(address);
+    };
+    ifaddrs* list = nullptr;
+    const bool listed = getifaddrs(&list) == 0;
+    for (const NetRange& range : wanted)
+    {
+        if (range.single())
+        {
+            in_addr address{};
+            address.s_addr = htonl(range.base);
+            add(address);
+            continue;
+        }
+        for (ifaddrs* each = listed ? list : nullptr; each; each = each->ifa_next)
         {
             if (each->ifa_addr && each->ifa_addr->sa_family == AF_INET)
             {
                 const in_addr address = ((sockaddr_in*)each->ifa_addr)->sin_addr;
-                if ((ntohl(address.s_addr) & 0xffc00000) == 0x64400000)
+                if (range.holds(address))
                 {
-                    addresses.push_back(address);
+                    add(address);
                 }
             }
         }
+    }
+    if (listed)
+    {
         freeifaddrs(list);
     }
     for (const in_addr& address : addresses)
     {
         char text[INET_ADDRSTRLEN] = "";
         inet_ntop(AF_INET, &address, text, sizeof(text));
+        if ((ntohl(address.s_addr) >> 24) != 127 && sNetToken.empty())
+        {
+            // Never reached: a token is made before the door is opened beyond loopback. Kept so
+            // that no change above can open it there without one.
+            LL_WARNS("SpatiWorldBridge") << "not listening on " << text << ": no token" << LL_ENDL;
+            continue;
+        }
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0)
         {
@@ -5147,7 +5299,8 @@ void openNet(S32 port)
         }
         nonBlocking(fd);
         sNetFds.push_back(fd);
-        LL_INFOS("SpatiWorldBridge") << "network door: listening on " << text << ":" << port << LL_ENDL;
+        LL_INFOS("SpatiWorldBridge") << "network door: listening on " << text << ":" << port
+                                     << (sNetToken.empty() ? ", no token asked" : ", token asked") << LL_ENDL;
     }
 }
 
@@ -5164,7 +5317,7 @@ void acceptNet()
             {
                 break;
             }
-            if (from.sin_family != AF_INET || !ownAddress(from.sin_addr))
+            if (from.sin_family != AF_INET || !allowedCaller(from.sin_addr))
             {
                 close(fd);
                 continue;
@@ -5176,9 +5329,43 @@ void acceptNet()
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
             sNetClients.insert(sNextClient);
-            sClients[sNextClient++].fd = fd;
+            Client& client = sClients[sNextClient++];
+            client.fd = fd;
+            client.locked = !sNetToken.empty();
         }
     }
+}
+
+// A caller that speaks lines gives the token in its first line, {"token": "..."}; the line may be
+// a request as well. True: the line is to be answered as a request.
+bool unlockLine(Client& client, const std::string& line)
+{
+    boost::system::error_code error;
+    boost::json::value parsed = boost::json::parse(line, error);
+    std::string given;
+    bool request = false;
+    if (!error && parsed.is_object())
+    {
+        const boost::json::object& object = parsed.as_object();
+        auto token = object.find("token");
+        if (token != object.end() && token->value().is_string())
+        {
+            given = std::string(token->value().as_string().c_str());
+        }
+        request = object.find("cmd") != object.end();
+    }
+    if (!sameToken(given, sNetToken))
+    {
+        client.out += "{\"ok\":false,\"error\":\"the token is needed first: {\\\"token\\\": \\\"...\\\"} (tools/claude-bridge/README.md)\"}\n";
+        client.leaving = true;
+        return false;
+    }
+    client.locked = false;
+    if (!request)
+    {
+        client.out += "{\"ok\":true}\n";
+    }
+    return request;
 }
 
 // A header's value, by its lower-case name; empty if it is not there.
@@ -5239,6 +5426,25 @@ bool httpRequest(Client& client, std::string& line)
     if (!httpHeader(head, "origin").empty())
     {
         return refuse("403 Forbidden", "not from a web page");
+    }
+    if (client.locked)
+    {
+        // "Authorization: Bearer TOKEN".
+        std::string given = httpHeader(head, "authorization");
+        if (given.size() > 7 && LLStringUtil::compareInsensitive(given.substr(0, 7), "bearer ") == 0)
+        {
+            given = given.substr(7);
+            LLStringUtil::trim(given);
+        }
+        else
+        {
+            given.clear();
+        }
+        if (!sameToken(given, sNetToken))
+        {
+            return refuse("401 Unauthorized", "Authorization: Bearer and the token are needed");
+        }
+        client.locked = false;
     }
     std::string type = httpHeader(head, "content-type");
     LLStringUtil::toLower(type);
@@ -5337,9 +5543,18 @@ void pollSocket()
         size_t start = 0, end;
         while ((end = client.in.find('\n', start)) != std::string::npos)
         {
+            if (client.leaving)
+            {
+                start = client.in.size();
+                break;
+            }
             if (end > start)
             {
-                lines.emplace_back(entry.first, client.in.substr(start, end - start));
+                const std::string line = client.in.substr(start, end - start);
+                if (!client.locked || unlockLine(client, line))
+                {
+                    lines.emplace_back(entry.first, line);
+                }
             }
             start = end + 1;
         }
@@ -5412,13 +5627,54 @@ void idle(void*)
         sWaits.clear();
     }
     static LLCachedControl<S32> net_port(gSavedSettings, "SpatiWorldBridgeTcpPort", 0);
+    static LLCachedControl<std::string> net_listen(gSavedSettings, "SpatiWorldBridgeTcpListen", "127.0.0.1");
+    static LLCachedControl<std::string> net_callers(gSavedSettings, "SpatiWorldBridgeTcpCallers", "127.0.0.0/8");
+    static LLCachedControl<std::string> net_token(gSavedSettings, "SpatiWorldBridgeTcpToken", "");
     const S32 wanted = (sListenFd >= 0 && net_port > 0 && net_port < 65536) ? (S32)net_port : 0;
-    if (wanted != sNetPort)
+    std::string opened_with;
+    if (wanted)
+    {
+        opened_with = llformat("%d\n", wanted) + net_listen() + "\n" + net_callers() + "\n" + net_token();
+    }
+    if (opened_with != sNetOpenedWith)
     {
         closeNet();
+        sNetOpenedWith = opened_with;
         if (wanted)
         {
-            openNet(wanted);
+            std::string token = net_token;
+            LLStringUtil::trim(token);
+            bool beyond_loopback = false;
+            for (const NetRange& range : netRanges(net_listen, "SpatiWorldBridgeTcpListen"))
+            {
+                beyond_loopback = beyond_loopback || !range.loopbackOnly();
+            }
+            if (beyond_loopback && token.empty())
+            {
+                // Open to more than this computer: never without a token. One is made, and written
+                // to the settings file now, so that it is there to be read and is the same next time.
+                token = newToken();
+                if (token.empty())
+                {
+                    LL_WARNS("SpatiWorldBridge") << "network door: no token could be made; not opened" << LL_ENDL;
+                }
+                else
+                {
+                    gSavedSettings.setString("SpatiWorldBridgeTcpToken", token);
+                    gSavedSettings.saveToFile(gSavedSettings.getString("ClientSettingsFile"), true);
+                    sNetOpenedWith = llformat("%d\n", wanted) + net_listen() + "\n" + net_callers() + "\n" + token;
+                    LL_INFOS("SpatiWorldBridge") << "network door: a token was made; it is the setting SpatiWorldBridgeTcpToken" << LL_ENDL;
+                }
+            }
+            if (!token.empty())
+            {
+                // The settings file holds a secret: it is for its user alone to read.
+                chmod(gSavedSettings.getString("ClientSettingsFile").c_str(), S_IRUSR | S_IWUSR);
+            }
+            if (!beyond_loopback || !token.empty())
+            {
+                openNet(wanted, net_listen, net_callers, token);
+            }
         }
     }
     if (sListenFd >= 0)

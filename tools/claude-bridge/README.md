@@ -4,7 +4,7 @@ For trying things in SpatiWorld through its bridge (Preferences > SpatiWorld: "L
 computer work on my objects' scripts"; the viewer's side is `indra/newview/spatiworldbridge.cpp`). Nothing here
 is anyone's creation: creations are kept outside this project.
 
-- `swbridge CMD key=json ...` -- one request to the bridge's socket, the answer printed. A value that is not
+- `swbridge CMD key=json ...` -- one request to the bridge (its socket, or a viewer on another computer: below), the answer printed. A value that is not
   JSON is sent as a string; a string with spaces needs JSON quotes: `name=\"a b\"`.
 - `slanim.py SPEC.json OUT.anim` -- writes a Second Life .anim from joint rotations in degrees.
 - `anims/` -- test animations, played on your own avatar only (`local_anim file=... [at=SECONDS] [stop=true]`;
@@ -21,19 +21,35 @@ posed as if wholly on each joint), `probe` (where something worn hangs to, in a 
 ## From another machine
 
 The bridge is a Unix socket only the user who runs the viewer can open
-(`$XDG_RUNTIME_DIR/spatiworld/bridge.sock`). With the debug setting `SpatiWorldBridgeTcpPort` set (0, the default,
-is off) the viewer also answers on that TCP port, on its loopback address and its
-Tailscale address only (`viewer.example.ts.net` and port 4000 in the examples below), and only to callers
-from those two networks. There is no password: the tailnet is the lock. The bridge answers once someone is
-logged in; before that the port is shut.
+(`$XDG_RUNTIME_DIR/spatiworld/bridge.sock`). The viewer can also answer on a TCP port: its network door. It is
+shut unless you open it, and everything about it is a setting of the viewer (Advanced > Show Debug Settings, or
+`user_settings/settings.xml` in the viewer's settings folder, `~/.spatiworld_x64`); nothing of any one network
+is written into the program.
 
-- **HTTP**: one request per connection, the answer is the response body.
-  `curl -s -H 'Content-Type: application/json' -d '{"id":1,"cmd":"upload","file":"/path/X.glb","calculate":true}' http://viewer.example.ts.net:4000/`
+| Setting | Default | What it is |
+|---|---|---|
+| `SpatiWorldBridgeTcpPort` | `0` (shut) | The port. With only this set the door is on the loopback address: for tools on the same computer. |
+| `SpatiWorldBridgeTcpListen` | `127.0.0.1` | This computer's addresses to listen on, separated by commas: an address (`192.0.2.10`), or a range (`100.64.0.0/10`, Tailscale's) for every address this computer has in it. |
+| `SpatiWorldBridgeTcpCallers` | `127.0.0.0/8` | Where a caller may come from: addresses or ranges (`192.0.2.0/24`). Anyone else is dropped unheard. |
+| `SpatiWorldBridgeTcpToken` | empty | The token every caller must give. Whenever the door listens on anything but loopback one is always asked: if this is empty then, the viewer makes one at random (64 hex digits), writes it here, and you read it from the debug settings or the settings file. Set with loopback only, it is asked there too. |
+
+An example, for a viewer reached over a private network at `viewer.example.ts.net` (`192.0.2.10`):
+`SpatiWorldBridgeTcpPort` 4000, `SpatiWorldBridgeTcpListen` `127.0.0.1, 192.0.2.10`, `SpatiWorldBridgeTcpCallers`
+`127.0.0.0/8, 192.0.2.0/24`. A change to any of the four is taken at once. The bridge answers once someone is
+logged in; before that the port is shut. The token is all that stands between that network and your objects and
+L$: keep it as you would a password, and empty the setting to have a new one made.
+
+- **HTTP**: one request per connection, the answer is the response body; the token goes in an `Authorization` header.
+  `curl -s -H 'Authorization: Bearer TOKEN' -H 'Content-Type: application/json' -d '{"id":1,"cmd":"upload","file":"/path/X.glb","calculate":true}' http://viewer.example.ts.net:4000/`
   The type must be `application/json` and there must be no `Origin` header (a web page cannot speak here);
-  anything but POST is refused. Some commands take minutes (`fit`, `upload calculate=true`): give curl `-m 300`.
+  anything but POST is refused, and a wrong or missing token is answered 401. Some commands take minutes
+  (`fit`, `upload calculate=true`): give curl `-m 300`.
 - **Lines**: connect to the port and speak as on the socket, one JSON object a line, answers matched by `"id"`,
-  as many requests as you like on one connection.
-  `printf '%s\n' '{"id":1,"cmd":"shape"}' | nc -q 300 viewer.example.ts.net 4000`
+  as many requests as you like on one connection. The first line must carry the token: `{"token": "TOKEN"}` alone
+  (answered `{"ok":true}`), or a `"token"` key in the first request. Without it the connection is told so and shut.
+  `printf '%s\n' '{"token":"TOKEN"}' '{"id":1,"cmd":"shape"}' | nc -q 300 viewer.example.ts.net 4000`
+- **`swbridge`** from another computer: put `{"host": "viewer.example.ts.net", "port": 4000, "token": "TOKEN"}` in
+  `~/.config/spatiworld/bridge.json` (`chmod 600`); without that file it speaks to the socket.
 
 A request is `{"id": N, "cmd": "NAME", ...the command's own keys}`; what `swbridge CMD key=value` sends is the
 same object. **Every file a command names is opened by the viewer, so it is a path on the viewer's machine**,

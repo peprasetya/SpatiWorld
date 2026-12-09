@@ -6624,16 +6624,49 @@
       <key>Value</key>
       <integer>0</integer>
     </map>
+    <key>SpatiWorldBridgeTcpCallers</key>
+    <map>
+      <key>Comment</key>
+      <string>With SpatiWorldBridgeTcpPort set: the addresses a caller of the coding tool's network door may come from, separated by commas; an address (192.0.2.7) or a range (192.0.2.0/24). Anyone else is dropped unheard.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>String</string>
+      <key>Value</key>
+      <string>127.0.0.0/8</string>
+    </map>
+    <key>SpatiWorldBridgeTcpListen</key>
+    <map>
+      <key>Comment</key>
+      <string>With SpatiWorldBridgeTcpPort set: this computer's addresses the coding tool's network door listens on, separated by commas; an address (192.0.2.7), or a range (100.64.0.0/10) for every address this computer has in it. Anything but 127.0.0.1 opens the door to other computers: a token (SpatiWorldBridgeTcpToken) is then always asked.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>String</string>
+      <key>Value</key>
+      <string>127.0.0.1</string>
+    </map>
     <key>SpatiWorldBridgeTcpPort</key>
     <map>
       <key>Comment</key>
-      <string>With SpatiWorldBridge on: also answer the coding tool over the network on this TCP port, on this computer's own address and its Tailscale address only (JSON lines, or HTTP POST with Content-Type: application/json). 0: not over the network. There is no password: anything on your Tailscale network can then work on your objects.</string>
+      <string>With SpatiWorldBridge on: also answer the coding tool on this TCP port (JSON lines, or HTTP POST with Content-Type: application/json). 0: not at all. On this computer's loopback address only, unless SpatiWorldBridgeTcpListen says otherwise.</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>S32</string>
       <key>Value</key>
       <integer>0</integer>
+    </map>
+    <key>SpatiWorldBridgeTcpToken</key>
+    <map>
+      <key>Comment</key>
+      <string>The token (password) a caller of the coding tool's network door must give: HTTP header Authorization: Bearer TOKEN, or a first line {&quot;token&quot;: &quot;TOKEN&quot;}. Always asked when SpatiWorldBridgeTcpListen has anything but the loopback address; left empty then, a random one is made and kept here. Empty with loopback only: none is asked.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>String</string>
+      <key>Value</key>
+      <string />
     </map>
     <key>SpatiWorldCanvasWidth</key>
     <map>
