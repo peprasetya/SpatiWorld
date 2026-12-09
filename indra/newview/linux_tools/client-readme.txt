@@ -1,23 +1,31 @@
-Firestorm - Linux Beta README
--=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
+SpatiWorld - Linux README
+-=-=-=-=-=-=-=-=-=-=-=-=-
 
-This document contains information about the Firestorm Linux
-client
+SpatiWorld is a modified version of the Firestorm viewer for Second Life
+and OpenSim worlds, made to be worn: with Spatiand (https://spatiand.com) and
+a pair of XR glasses the world is drawn in stereo around you, following your
+head, with the viewer's windows and menus as panels in front of you. Without
+Spatiand it runs as an ordinary viewer in a window.
+
+SpatiWorld is not Firestorm and is not made, endorsed or supported by The
+Phoenix Firestorm Project or by Linden Lab: do not ask them for help with it.
+Its source, with every change on top of Firestorm's release, is at
+<https://github.com/peprasetya/SpatiWorld>. The viewer is under the GNU Lesser
+General Public License 2.1 (LGPL-license.txt); the libraries it carries are
+listed with their licences in licenses.txt. Second Life and Linden Lab are
+trademarks of Linden Research, Inc.; Firestorm belongs to The Phoenix
+Firestorm Project, Inc. Using it on Second Life is subject to Linden Lab's
+Policy on Third-Party Viewers.
+
+The rest of this file is Firestorm's Linux README, with the names, folders
+and addresses changed to SpatiWorld's.
 
 1. Introduction
 2. System Requirements
 3. Installing & Running
 4. Known Issues
 5. Troubleshooting
-   5.1. 'Error creating window.'
-   5.2. System hangs
-   5.3. Blank window after minimizing it
-   5.4. Audio
-   5.5. 'Alt' key for camera controls doesn't work
-   5.6. In-world streaming movie, music and Flash playback
 6. Advanced Troubleshooting
-   6.1. Audio
-   6.2. OpenGL
 7. Obtaining and working with the client source code
 8. Getting more help, and reporting problems
 
@@ -25,16 +33,9 @@ client
 1. INTRODUCTION
 -=-=-=-=-=-=-=-
 
-Hi!  This is a BETA release of the Firestorm client for Linux.
-The 'beta' status means that although we're still smoothing-out a few rough
-edges, this version of the client is functionally complete and should
-work quite well 'out of the box'.
-
-We encourage you to try it out and let us know of its compatibility
-with your system.  Be aware that although this is a 'beta' client, it connects
-to the main Second Life world and changes you make there are permanent.
-
-Please enjoy!
+This is SpatiWorld for 64-bit Linux, built on Ubuntu 22.04. Be aware that
+it connects to the main Second Life world (with a Second Life account of
+your own) and changes you make there are permanent.
 
 
 2. SYSTEM REQUIREMENTS
@@ -59,10 +60,10 @@ Minimum requirements:
           o OR ATI Radeon 8500, 9250, or better
           (nVidia cards are recommended for the Linux client)
 
-      **NOTE**: Firestorm absolutely requires you to have recent, correctly-
+      **NOTE**: SpatiWorld absolutely requires you to have recent, correctly-
       configured OpenGL 3D drivers for your hardware - the graphics drivers
       that came with your operating system may not be good enough!  See the
-      TROUBLESHOOTING section if you encounter problems starting Firestorm.
+      TROUBLESHOOTING section if you encounter problems starting SpatiWorld.
 
 For a more comfortable experience, the RECOMMENDED hardware for the Second
 Life Linux client is very similar to that for Windows, as detailed at:
@@ -72,11 +73,11 @@ Life Linux client is very similar to that for Windows, as detailed at:
 3. INSTALLING & RUNNING
 -=-=-=-=-=-=-=-=-=-=-=-
 
-The Firestorm Linux client can entirely run from the directory you have
+The SpatiWorld Linux client can entirely run from the directory you have
 unpacked it into - no installation step is required.  If you wish to
 perform a separate installation step anyway, you may run './install.sh'
 
-Run './firestorm' from the installation directory to start Firestorm.
+Run './spatiworld' from the installation directory to start SpatiWorld.
 
 For in-world MOVIE and MUSIC PLAYBACK, you will need (32-bit) GStreamer 0.10
 installed on your system.  This is optional - it is not required for general
@@ -86,9 +87,9 @@ plugins you have; if you cannot play a certain in-world movie then you are
 probably missing the appropriate GStreamer plugin on your system - you may
 be able to install it (see TROUBLESHOOTING).
 
-User data is stored in the hidden directory ~/.firestorm by default; you may
-override this location with the FIRESTORM_USER_DIR, or FIRESTORM_X64_USER_DIR
-if using the 64 bit version, environment variable if you wish.
+User data is stored in the hidden directory ~/.spatiworld_x64 by default; you
+may override this location with the SPATIWORLD_X64_USER_DIR environment
+variable if you wish.
 
 
 4. KNOWN ISSUES
@@ -101,7 +102,7 @@ if using the 64 bit version, environment variable if you wish.
 -=-=-=-=-=-=-=-=-=
 
 The client prints a lot of diagnostic information to the console it was
-run from.  Most of this is also replicated in ~/.firestorm/logs/Firestorm.log
+run from.  Most of this is also replicated in ~/.spatiworld_x64/logs/SpatiWorld.log
 - this is helpful to read when troubleshooting, especially 'WARNING' and
 'ERROR' lines.
 
@@ -111,7 +112,7 @@ VOICE PROBLEMS?  See the separate README-linux-voice.txt file for Voice
 SPACENAVIGATOR OR JOYSTICK PROBLEMS?  See the separate
   README-linux-joystick.txt file for configuration information.
 
-PROBLEM 1:- Firestorm fails to start up, with a warning on the console like:
+PROBLEM 1:- SpatiWorld fails to start up, with a warning on the console like:
    'Error creating window.' or
    'Unable to create window, be sure screen is set at 32-bit color' or
    'SDL: Couldn't find matching GLX visual.'
@@ -128,21 +129,21 @@ SOLUTION:- Usually this indicates that your graphics card does not meet
    required Linux drivers straight from your graphics card manufacturer:
    - <https://wiki.firestormviewer.org/downloads#video_drivers>
 
-PROBLEM 2:- My whole system seems to hang when running Firestorm.
+PROBLEM 2:- My whole system seems to hang when running SpatiWorld.
 SOLUTION:- This is typically a hardware/driver issue.  The first thing to
    do is to check that you have the most recent official drivers for your
    graphics card (see PROBLEM 1).
 SOLUTION:- Some residents with ATI cards have reported that running
-   'sudo aticonfig --locked-userpages=off' before running Firestorm solves
+   'sudo aticonfig --locked-userpages=off' before running SpatiWorld solves
    their stability issues.
-SOLUTION:- As a last resort, you can disable most of Firestorm's advanced
-   graphics features by editing the 'firestorm' script and removing the '#'
+SOLUTION:- As a last resort, you can disable most of SpatiWorld's advanced
+   graphics features by editing the 'spatiworld' script and removing the '#'
    from the line which reads '#export LL_GL_NOEXT=x'
 
-PROBLEM 3:- After I minimize the Firestorm window, it's just blank when
+PROBLEM 3:- After I minimize the SpatiWorld window, it's just blank when
    it comes back.
 SOLUTION:- Some Linux desktop 'Visual Effects' features are incompatible
-   with Firestorm.  One reported solution is to use your desktop
+   with SpatiWorld.  One reported solution is to use your desktop
    configuration program to disable such effects.  For example, on Ubuntu 7.10,
    use the desktop toolbar menu to select System -> Preferences -> Appearance,
    then change 'Visual Effects' to 'None'.
@@ -150,17 +151,17 @@ SOLUTION:- Some Linux desktop 'Visual Effects' features are incompatible
 PROBLEM 4:- Music and sound effects are silent or very stuttery.
 SOLUTION:- The most common solution is to ensure that you have the 'esd'
    program (part of the 'esound' package) installed and running before you
-   start Firestorm.  Users of Ubuntu (and some other) Linux systems can
+   start SpatiWorld.  Users of Ubuntu (and some other) Linux systems can
    simply run the following to install and configure 'esound':
      sudo apt-get install esound
   For others, simply running 'esd&' from a command-line should get it running.
 
 PROBLEM 5:- Using the 'Alt' key to control the camera doesn't work or just
-   moves the Firestorm window.
+   moves the SpatiWorld window.
 SOLUTION:- Some window managers eat the Alt key for their own purposes; you
    can configure your window manager to use a different key instead (for
    example, the 'Windows' key!) which will allow the Alt key to function
-   properly with mouse actions in Firestorm and other applications.
+   properly with mouse actions in SpatiWorld and other applications.
 
 PROBLEM 6:- In-world movie, music, or Flash playback doesn't work for me.
 SOLUTION:- You need to have a working installation of GStreamer 0.10; this
@@ -170,18 +171,18 @@ SOLUTION:- You need to have a working installation of GStreamer 0.10; this
    from your vendor (i.e. the 'Ugly' plugins) or an appropriate third party.
    For Flash playback, you need to have Flash 10 installed for your normal
    web browser (for example, Firefox).  PulseAudio is required for Flash
-   volume control / muting to fully function inside Firestorm.
+   volume control / muting to fully function inside SpatiWorld.
 
 
 6. ADVANCED TROUBLESHOOTING
 -=-=-=-=-=-=-=-=-=-=-=-=-=-
 
-The 'firestorm' script which launches Firestorm contains some
+The 'spatiworld' script which launches SpatiWorld contains some
 configuration options for advanced troubleshooters.
 
-* AUDIO - Edit the 'secondlife' script and you will see these audio
+* AUDIO - Edit the 'spatiworld' script and you will see these audio
   options: LL_BAD_OPENAL_DRIVER, LL_BAD_FMODSTUDIO_DRIVER.
-  Firestorm tries to use OpenAL, FMODSTUDIO (PULSEAUDIO, ALSA)
+  SpatiWorld tries to use OpenAL, FMODSTUDIO (PULSEAUDIO, ALSA)
   audio drivers in this order; you may uncomment the corresponding LL_BAD_*
   option to skip an audio driver which you believe may be causing you trouble.
 
@@ -199,31 +200,16 @@ configuration options for advanced troubleshooters.
 7. OBTAINING AND WORKING WITH THE CLIENT SOURCE CODE
 -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
-We're pleased to have released Firestorm client's source code under
-an Open Source license compatible with the 'LGPL'.
+SpatiWorld's source code is under the GNU Lesser General Public License 2.1:
+<https://github.com/peprasetya/SpatiWorld>
+It is Firestorm's, whose own source is at
 <https://wiki.firestormviewer.org/downloads#source_code>
 
 
 8. GETTING MORE HELP AND REPORTING PROBLEMS
 -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 
-For general help and support with Firestorm:
-<http://wiki.firestormviewer.org>
-
-In-world discussion: 
-
-Main support: Join one of our in-world support groups.
-<http://wiki.firestormviewer.org/firestorm_in-world_groups>
-
-There is also a 'Linux Client Users' group inside Second Life which 
-is free to join.  You can find it by pressing the 'Search' button at 
-the bottom of the window and then selecting the 'Groups' tab and 
-searching for 'Linux'.  This group is useful for discussing Linux 
-issues with fellow Linux client users who are online.
-
-The Firestorm Issue Tracker:
-<https://jira.firestormviewer.org/>
-This is the right place for finding known issues and reporting new
-bugs in all Firestorm releases if you find that the Troubleshooting
-section in this file hasn't helped.
-
+SpatiWorld is made by one person and tested on his own machines; it may not
+work on yours. Report problems as issues at
+<https://github.com/peprasetya/SpatiWorld/issues>
+-- not to Firestorm's support groups or issue tracker, nor to Linden Lab.
