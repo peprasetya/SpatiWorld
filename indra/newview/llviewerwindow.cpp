@@ -7383,6 +7383,11 @@ S32 LLViewerWindow::getChatConsoleBottomPad()
 LLRect LLViewerWindow::getChatConsoleRect()
 {
     LLRect full_window(0, getWindowHeightScaled(), getWindowWidthScaled(), 0);
+    // <SpatiWorld> In the glasses the window is the whole canvas, and chat said nearby was
+    // written in its far bottom left corner, out of sight. It is written in the box the world
+    // is seen in, with the menus and toolbars.
+    SpatiandStereo::chromeBox(full_window);
+    // </SpatiWorld>
     LLRect console_rect = full_window;
 
     const S32 CONSOLE_PADDING_TOP = 24;
@@ -7410,7 +7415,7 @@ LLRect LLViewerWindow::getChatConsoleRect()
         //console_rect.mRight  = console_rect.mLeft + 2 * getWindowWidthScaled() / 3;
         static LLCachedControl<S32> nearbyToastWidth(gSavedSettings, "NearbyToastWidth");
         F32 percentage = nearbyToastWidth / 100.0f;
-        console_rect.mRight = S32((console_rect.mRight - CONSOLE_PADDING_RIGHT ) * percentage);
+        console_rect.mRight = full_window.mLeft + S32((full_window.getWidth() - CONSOLE_PADDING_RIGHT ) * percentage); // <SpatiWorld/> from its left edge, which is not 0 in the glasses
         //</AO>
     }
 

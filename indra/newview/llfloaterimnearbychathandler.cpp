@@ -29,6 +29,7 @@
 #include "llagent.h"
 #include "llagentdata.h" // for gAgentID
 #include "llfloaterimnearbychathandler.h"
+#include "spatiandstereo.h" // <SpatiWorld/>
 
 #include "llchatitemscontainerctrl.h"
 #include "llfirstuse.h"
@@ -454,6 +455,15 @@ void LLFloaterIMNearbyChatScreenChannel::arrangeToasts()
 
     LLRect channel_rect;
     mFloaterSnapRegion->localRectToOtherView(mFloaterSnapRegion->getLocalRect(), &channel_rect, gFloaterView);
+    // <SpatiWorld> In the glasses the floaters' region is the whole canvas, and chat said nearby
+    // came up in its far bottom left corner, out of sight. It comes up in the box the world is
+    // seen in, with the rest of what must not be lost.
+    LLRect chrome_box;
+    if (SpatiandStereo::chromeBox(chrome_box))
+    {
+        gViewerWindow->getRootView()->localRectToOtherView(chrome_box, &channel_rect, gFloaterView);
+    }
+    // </SpatiWorld>
     channel_rect.mLeft += 10;
     channel_rect.mRight = channel_rect.mLeft + 300;
 
@@ -480,7 +490,7 @@ void LLFloaterIMNearbyChatScreenChannel::arrangeToasts()
 
         S32 toast_top = bottom + toast->getRect().getHeight() + margin;
 
-        if(toast_top > channel_rect.getHeight())
+        if(toast_top > channel_rect.mTop /* <SpatiWorld/> its top, not its height: the box does not start at 0 */)
         {
             while(it!=m_active_toasts.end())
             {
