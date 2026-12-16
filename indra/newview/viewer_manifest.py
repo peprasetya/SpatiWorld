@@ -2343,24 +2343,23 @@ class LinuxManifest(ViewerManifest):
                               '-exec', 'chmod', new, '{}', ';'])
         self.package_file = installer_name + '.tar.xz'
 
-        # temporarily move directory tree so that it has the right
-        # name in the tarfile
+        # The directory tree gets the right name inside the tarfile as it is written. It used to be
+        # moved to that name and back, which takes it away from under a viewer running from it, and
+        # cannot be done at all where it is a mount of its own.
         realname = self.get_dst_prefix()
         tempname = self.build_path_of(installer_name)
-        self.run_command(["mv", realname, tempname])
-        try:
-            # only create tarball if it's a release build.
-            if self.args['buildtype'].lower() == 'release':
-                # --numeric-owner hides the username of the builder for
-                # security etc.
-                self.run_command(['tar', '-C', self.get_build_prefix(),
-                                  '--numeric-owner', self.fs_linux_tar_excludes(), '-caf',
-                                 tempname + '.tar.xz', installer_name])
-            else:
-                print("Skipping %s.tar.xz for non-Release build (%s)" % \
-                      (installer_name, self.args['buildtype']))
-        finally:
-            self.run_command(["mv", tempname, realname])
+        # only create tarball if it's a release build.
+        if self.args['buildtype'].lower() == 'release':
+            # --numeric-owner hides the username of the builder for
+            # security etc. The transform's S leaves what symbolic links point at alone.
+            realbase = os.path.basename(os.path.normpath(realname))
+            self.run_command(['tar', '-C', os.path.dirname(os.path.normpath(realname)),
+                              '--numeric-owner', self.fs_linux_tar_excludes(),
+                              '--transform=s,^%s,%s,S' % (re.escape(realbase), installer_name), '-caf',
+                             tempname + '.tar.xz', realbase])
+        else:
+            print("Skipping %s.tar.xz for non-Release build (%s)" % \
+                  (installer_name, self.args['buildtype']))
 
     def strip_binaries(self):
         if self.args['buildtype'].lower() == 'release' and self.is_packaging_viewer():
