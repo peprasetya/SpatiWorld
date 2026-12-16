@@ -76,6 +76,12 @@ Upload on the window as it stands. It fails unless a fee has been calculated for
 clears it) and N is that fee, and unless the window itself allows Upload. Answered when the window closes on
 success (`uploaded`), or with the log when it fails. Never sent in a test: it costs L$.
 
+## Hair and other unrigged things under a garment
+
+`fit prim=ID unrigged=true` -- measures against what is worn unrigged as well (hair made of prims under a raised
+hood), its faces where they are drawn at that moment. `fit` looks at rigged mesh alone otherwise. Such a body is
+marked `unrigged` in the reply, and has no weights to give; `skip` and `only` work on it as on the others.
+
 ## The skin's weights under a garment
 
 `fit prim=ID weights=true [dry=true] [reach=0.06] [skip=[ids]] [only=[ids]] [classic=true]` -- besides what

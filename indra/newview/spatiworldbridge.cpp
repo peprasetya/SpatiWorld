@@ -2243,6 +2243,8 @@ bool fitNearest(const LLVector3& p, const FitGrid& grid, const std::vector<FitTr
 //     [want=FILE] [joints=[names]]   (joints: also "posed_on", each point posed as if wholly on that joint)
 //     [weights=true]   (also "skin", "skin_joints", "skin_d", "skin_body": the body's weights under each
 //                       garment point, mixed from its nearest skin triangle; only at the garment's points)
+//     [unrigged=true]  (what is worn unrigged counts as body too, its faces where they are drawn now: hair on
+//                       the skull under a raised hood; such a body has no weights. Only rigged mesh otherwise)
 // "want": a file holding one number for each of the garment's points, in the order of "at" -- how far
 // off the skin that point is to lie (as it did on the body the garment was made on); below zero, the
 // point is only kept clear. With it cloth standing off this body is drawn in as well as cloth in the
@@ -2379,6 +2381,61 @@ void doFit(const Asker& asker, const LLSD& request)
                 body["lod"] = vol->getLOD();
                 bodies.append(body);
                 nearest_count.push_back(0);
+            }
+        }
+    }
+    // unrigged=true: what is worn unrigged is body too, where it is drawn now (hair made of prims on
+    // the skull comes through a raised hood, if the fit looks at rigged mesh alone). Faces set to nothing
+    // are left out as a mesh body's are; no weights (a corner of -1, as the classic body's).
+    if (request["unrigged"].asBoolean())
+    {
+        for (auto& point : gAgentAvatarp->mAttachmentPoints)
+        {
+            LLViewerJointAttachment* attachment = point.second;
+            if (!attachment || attachment->getIsHUDAttachment()) continue;
+            for (auto& worn : attachment->mAttachedObjects)
+            {
+                if (worn.isNull()) continue;
+                std::vector<LLViewerObject*> parts{ worn.get() };
+                for (auto& child : worn->getChildren()) parts.push_back(child.get());
+                for (LLViewerObject* part : parts)
+                {
+                    LLVOVolume* vol = dynamic_cast<LLVOVolume*>(part);
+                    if (!vol || vol == garment || vol->mIsLocalMesh || vol->isRiggedMesh()) continue;
+                    if (skip.count(vol->getID()) || (!only.empty() && !only.count(vol->getID()))) continue;
+                    LLVolume* volume = vol->getVolume();
+                    if (!volume) continue;
+                    const S32 owner = (S32)bodies.size();
+                    S32 made = 0;
+                    for (S32 i = 0; i < volume->getNumVolumeFaces(); ++i)
+                    {
+                        const LLTextureEntry* te = vol->getTE((U8)i);
+                        if (te && te->getColor().mV[VALPHA] < 0.01f) continue;
+                        const LLVolumeFace& face = volume->getVolumeFace(i);
+                        if (!face.mPositions || !face.mIndices) continue;
+                        std::vector<LLVector3> at(face.mNumVertices);
+                        for (S32 j = 0; j < face.mNumVertices; ++j)
+                            at[j] = vol->volumePositionToAgent(LLVector3(face.mPositions[j].getF32ptr()));
+                        for (S32 j = 0; j + 2 < face.mNumIndices; j += 3)
+                        {
+                            FitTriangle t;
+                            t.a = at[face.mIndices[j]]; t.b = at[face.mIndices[j + 1]]; t.c = at[face.mIndices[j + 2]];
+                            t.n = (t.b - t.a) % (t.c - t.a);
+                            if (t.n.normalize() < 1e-9f) continue;
+                            t.owner = owner;
+                            triangles.push_back(t);
+                            ++made;
+                        }
+                    }
+                    if (!made) continue;
+                    LLSD body;
+                    body["id"] = vol->getID();
+                    body["triangles"] = made;
+                    body["lod"] = vol->getLOD();
+                    body["unrigged"] = true;
+                    bodies.append(body);
+                    nearest_count.push_back(0);
+                }
             }
         }
     }
